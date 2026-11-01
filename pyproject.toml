@@ -28,6 +28,7 @@ dependencies = [
     "atomate2[phonons]==0.1.4",
     "pymatgen-core==2026.5.17",
     "pymatgen==2026.5.4",
+    "ase==3.28.0",
 ]
 
 [project.optional-dependencies]
