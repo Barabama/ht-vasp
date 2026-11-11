@@ -14,7 +14,15 @@ from pymatgen.core import Structure
 CONTEXT_SOURCE = "htvasp_workflow_context"
 CONTEXT_VERSION = "htvasp-magnetic-context/v1"
 PRODUCER_RECIPE_VERSION = "main_w90-v2"
-COORDINATE_TOLERANCE = 1.0e-6
+#: How close a fractional coordinate must be to an ideal special position
+#: (0, 1/2, ...) to be mapped onto it.  Raised from 1e-6 to 2e-6 because an
+#: R3-relaxed B2 cell can drift by ~1.6e-6 in the body-centre coordinate
+#: (BCC-Cr-Cr-2: 0.499998431 vs 0.5, residual 1.57e-6) and a tolerance tighter
+#: than the drift makes ``_bcc_context`` fail to find the body-centre site --
+#: which silently demotes the whole artifact to ``needs_input`` (no
+#: ``site_to_sublattice``, therefore no TC/TN at all).  Verified that 2e-6 (and
+#: up to 1e-5) leaves every other endpoint's mapping unchanged.
+COORDINATE_TOLERANCE = 2.0e-6
 
 
 def _rounded(value: float) -> float:

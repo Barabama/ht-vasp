@@ -130,3 +130,37 @@ def test_maker_passes_context_to_new_tb2j_job_without_execution(monkeypatch):
     flow = Tb2jMaker(magnetic_context=context).make(_bcc_reversed())
 
     assert flow.jobs[-1].function_kwargs["magnetic_context"] == context
+
+
+def test_bcc_mapping_tolerates_r3_relaxation_drift():
+    """A relaxed body-centre coordinate must still map to the B2 sublattice.
+
+    BCC-Cr-Cr-2's archived cell puts the body-centre site at 0.499998431
+    instead of 0.5 (residual 1.57e-6).  With the old 1e-6 tolerance
+    ``_bcc_context`` could not find it, the role fell back to
+    ``needs_review``, ``site_to_sublattice`` came out empty, and the whole
+    artifact degraded to ``needs_input`` -- no TC and no TN, even with a
+    perfectly good exchange matrix.
+    """
+
+    structure = Structure(
+        Lattice.cubic(2.871089),
+        ["Cr", "Cr"],
+        [[0.0, 0.0, 1.000000345], [0.499998431, 0.499998431, 0.499998431]],
+    )
+    context = build_magnetic_context("BCC-Cr-Cr-2", structure)
+
+    assert context["calphad"]["status"] == "ready"
+    assert context["calphad"]["site_to_sublattice"] == {"Cr1": 0, "Cr2": 1}
+    # A Cr-Cr ordered cell maps each site to its own sublattice, both occupied
+    # by CR: the B2 description is what makes the AFM sign meaningful.
+    assert context["calphad"]["endmember_components"] == ["CR", "CR"]
+
+    # The ideal cell off a well-converged relaxation still maps as before.
+    ideal = Structure(
+        Lattice.cubic(2.871089), ["Cr", "Cr"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    assert build_magnetic_context("BCC-Cr-Cr-2", ideal)["calphad"]["site_to_sublattice"] == {
+        "Cr1": 0,
+        "Cr2": 1,
+    }
