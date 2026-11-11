@@ -72,28 +72,9 @@ VASP_ARGS = {
 # Initial magnetic moments per element (muB).  Copied verbatim from
 # main_qha.py (itself from the verified submit_tb2j.sh) so the DFPT and QHA/TB2J
 # entries start from the SAME spin guess: a zero start falls into the
-# non-magnetic solution for Cr-containing cells, which is 0.28 eV/atom above the
-# magnetic ground state.  Elements outside the 7-element pool are carried for
-# the shared pool; the values for the pool elements are identical to the
-# package default in htvasp.dfpt_qha.input_set.
-MAGMOM = {
-    "Al": 1.0,
-    "Co": 3.0,
-    "Cr": 3.0,
-    "Cu": 5.0,
-    "Fe": 5.0,
-    "Hf": 1.0,
-    "Mn": 5.0,
-    "Mo": 3.0,
-    "Nb": 3.0,
-    "Ni": 2.0,
-    "Re": 1.0,
-    "Ta": 3.0,
-    "Ti": 3.0,
-    "V": 3.0,
-    "W": 3.0,
-    "Zr": 1.0,
-}
+# Initial magnetic moments (muB): single source of truth, shared with
+# QHA / SQS / W90 / spin screen.  Do not copy this table again.
+from htvasp.model.magmom import MAGMOM_BY_ELEMENT as MAGMOM
 
 #: Endpoints whose spin screen chose the antiferromagnetic branch.  The screen
 #: ran free nm / fm / afm relaxations and compared energies; ``afm`` won for
@@ -568,7 +549,15 @@ def refit_vt(names: list[str]) -> list[dict]:
             results.append({"endpoint": name, "ok": False, "error": "no analysis JSON"})
             continue
         document = json.loads(source.read_text())
-        if not document.get("ok") or "free_energies_eV" not in document:
+        # A non-harmonic endpoint ships its curves under ``*_conditional`` so a
+        # consumer that ignores ``qha_applicability`` fails loudly.  The refit
+        # is a post-processing step that deliberately works on those curves --
+        # it is what produces the per-temperature BM3 residual used to judge
+        # them -- so it reads either spelling and records which one it used.
+        free_energies = document.get("free_energies_eV")
+        if free_energies is None:
+            free_energies = document.get("free_energies_eV_conditional")
+        if not document.get("ok") or free_energies is None:
             log.warning("%s: analysis did not succeed; nothing to refit", name)
             results.append(
                 {"endpoint": name, "ok": False, "error": "analysis did not succeed"}
@@ -578,7 +567,7 @@ def refit_vt(names: list[str]) -> list[dict]:
             output = continuous_thermal_eos(
                 document["volumes"],
                 document["static_energies_eV"],
-                document["free_energies_eV"],
+                free_energies,
                 document["temperatures"],
                 pressure_gpa=float(document.get("pressure_gpa", 0.0)),
                 n_atoms_cell=int(document.get("n_atoms_cell", 1)),

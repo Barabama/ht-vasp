@@ -583,3 +583,63 @@ def test_continuous_eos_on_the_archived_tantalum_run():
     # thermal expansion: V(300 K) above V(0 K)
     assert output["equilibrium_volume_angstrom3"][3] > output["equilibrium_volume_angstrom3"][0]
     assert output["bulk_modulus_GPa"][3] < output["bulk_modulus_GPa"][0]
+
+
+def _conditional_thermal(applicability="finite_q_soft_mode", non_harmonic=(0, 1, 2)):
+    return {
+        "temperatures": [0.0, 300.0],
+        "volumes": [
+            _volume(i, 30.0 + i, -10.0 + 0.02 * (i - 2) ** 2,
+                    [-1.0 - 0.1 * i, -2.0])
+            for i in range(5)
+        ],
+        "qha_applicability": applicability,
+        "non_harmonic_volume_indices": list(non_harmonic),
+    }
+
+
+def test_a_harmonic_endpoint_keeps_the_plain_gibbs_field():
+    result = analyze_dfpt_qha(_conditional_thermal("harmonic_QHA_applicable", ())).run(_store())
+    out = result.output
+    assert "gibbs_eV" in out
+    assert "free_energies_eV" in out
+    assert "gibbs_eV_conditional" not in out
+    assert "conditional_reason" not in out
+
+
+@pytest.mark.parametrize("verdict", [
+    "finite_q_soft_mode",
+    "gamma_soft_mode",
+    "incommensurate_soft_mode_suspected",
+    "numerical_unresolved",
+])
+def test_a_non_harmonic_endpoint_ships_under_conditional_names(verdict):
+    """A consumer that forgets to read ``qha_applicability`` must fail loudly.
+
+    The plain ``gibbs_eV`` name used to carry a truncated harmonic sum for
+    every endpoint, so a consumer that ignored the label fitted a non-harmonic
+    curve with no sign anything was missing.  Absent plain names turn that into
+    a KeyError instead.
+    """
+
+    result = analyze_dfpt_qha(_conditional_thermal(verdict)).run(_store())
+    out = result.output
+    assert "gibbs_eV" not in out
+    assert "free_energies_eV" not in out
+    assert len(out["gibbs_eV_conditional"]) == 2
+    assert len(out["free_energies_eV_conditional"]) == 5
+    assert verdict in out["conditional_reason"]
+    assert "3 of 5" in out["conditional_reason"]
+    # the label still ships, so a consumer can branch on it
+    assert out["qha_applicability"] == verdict
+    assert out["non_harmonic_volume_indices"] == [0, 1, 2]
+    # units follow the values to their new name
+    assert out["units"]["gibbs_eV"] == "eV per cell"
+
+
+def test_conditional_endpoint_still_does_not_stop_the_flow():
+    """Recording a conditional product is not a failure: the flow continues."""
+
+    result = analyze_dfpt_qha(_conditional_thermal()).run(_store())
+    assert result.output["ok"] is True
+    assert result.stop_children is False

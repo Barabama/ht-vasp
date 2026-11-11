@@ -291,6 +291,11 @@ def continuous_thermal_eos(
             t for t, edge in zip(t_grid, at_edge) if edge
         ],
     }
+    # Same rule as ``analyze_dfpt_qha``: ``continuous_thermal_eos`` is a pure
+    # post-processor that never saw a stability verdict, so it cannot know
+    # whether the curves it was handed are usable.  It always reports the plain
+    # names and the caller renames them if the endpoint is conditional; see
+    # ``main_dfpt_qha.refit_vt``.
     return {
         "schema_version": "htvasp-dfpt-qha-vt/v1",
         "pressure_gpa": float(pressure_gpa),
@@ -515,6 +520,38 @@ def analyze_dfpt_qha(
             f"artefact of where the scan stopped"
         )
 
+    applicability = thermal.get("qha_applicability", "harmonic_QHA_applicable")
+    non_harmonic = thermal.get("non_harmonic_volume_indices", [])
+    # ``qha_applicability`` used to be a label carried beside ordinary-looking
+    # data: a consumer that read ``gibbs_eV`` and ignored the label got a
+    # truncated harmonic sum with no sign that anything was missing.  The
+    # energies are still produced -- stopping the flow would leave every soft
+    # endpoint with diagnostics and no curve, and re-running the analysis costs
+    # more than recording what was computed -- but a conditional product must
+    # not share a field name with a usable one.  So the plain names carry the
+    # values only when the endpoint is harmonic; otherwise they ship under
+    # ``*_conditional`` and the plain names are absent, which makes a missing
+    # applicability check fail loudly (KeyError) instead of silently fitting a
+    # non-harmonic curve.
+    harmonic = applicability == "harmonic_QHA_applicable"
+    energy_fields: dict[str, Any] = (
+        {
+            "free_energies_eV": free_energy.tolist(),
+            "gibbs_eV": gibbs,
+        }
+        if harmonic
+        else {
+            "free_energies_eV_conditional": free_energy.tolist(),
+            "gibbs_eV_conditional": gibbs,
+            "conditional_reason": (
+                f"qha_applicability={applicability}; "
+                f"{len(non_harmonic)} of {len(per_volume)} volumes are not "
+                "harmonic, so the thermal sum omits those modes and this is "
+                "not a harmonic free energy"
+            ),
+        }
+    )
+
     return Response(
         output={
             "ok": True,
@@ -522,8 +559,7 @@ def analyze_dfpt_qha(
             "temperatures": temperatures,
             "volumes": volumes.tolist(),
             "static_energies_eV": static.tolist(),
-            "free_energies_eV": free_energy.tolist(),
-            "gibbs_eV": gibbs,
+            **energy_fields,
             "equilibrium_volume_angstrom3": equilibrium_volume,
             "eos": eos,
             "v0_inside_sampled_window": inside,
@@ -534,12 +570,8 @@ def analyze_dfpt_qha(
             "n_validated": thermal.get("n_validated"),
             "n_requested": thermal.get("n_requested"),
             # what the product is, not just whether the fit converged
-            "qha_applicability": thermal.get(
-                "qha_applicability", "harmonic_QHA_applicable"
-            ),
-            "non_harmonic_volume_indices": thermal.get(
-                "non_harmonic_volume_indices", []
-            ),
+            "qha_applicability": applicability,
+            "non_harmonic_volume_indices": non_harmonic,
             "volume_stability": [
                 {
                     "index": int(r["index"]),
