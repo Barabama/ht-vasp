@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from atomate2.vasp.sets.base import VaspInputGenerator
+from pymatgen.core import Structure
 from pymatgen.io.vasp import Kpoints
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from htvasp.tb2j.magmom_source import assert_single_magmom_source
+
 if TYPE_CHECKING:
-    from pymatgen.core import Structure
     from pymatgen.io.vasp import VaspInput
 
 log = logging.getLogger(__name__)
@@ -58,6 +60,15 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
     projections, and may override ``dis_froz_max``.
 
     Args:
+        moments: Per-site initial moments, one per POSCAR site, in the SAME
+            order as the structure handed to ``get_input_set``.  When set they
+            are attached to the symmetrized structure as a ``magmom`` site
+            property, which pymatgen turns into the INCAR ``MAGMOM`` -- so an
+            antiferromagnetic start (``[3.0, -3.0]``) survives.  Leave it None
+            to fall back to the element-keyed ``MAGMOM`` in
+            ``user_incar_settings``; note that the element-keyed dict cannot
+            express AFM order at all, because both sites of a Cr-Cr cell share
+            one element.
         elements: Magnetic elements used for the TB2J ``--elements`` flag and,
             when no structure is available, as the fallback projection list.
         num_wann: Number of Wannier orbitals. If None, auto-derived as
@@ -78,6 +89,7 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
             verified 8x8x8 Gamma-centered grid from ``tb2j_test/SER-Co/W90``.
     """
 
+    moments: list[float] | None = None
     elements: list[str] = field(default_factory=list)
     num_wann: int | None = None
     num_bands_extra: int = 20
@@ -92,8 +104,44 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
     # (44 endpoints x 2 spins, scripts/w90/w90sweep.py) showed 2000 / 1e-6
     # converges 81/88 channels and 39/44 endpoints, with a median of only 192
     # iterations -- so 2000 is headroom, not the typical cost.
+    #: Disentanglement windows, in eV.  The defaults are the archived recipe
+    #: that produced the 44 old-pool runs and the first 12 new-pool runs.  They
+    #: are NOT a universal optimum: an offline replay sweep over the new-pool
+    #: cells (scripts/w90/newpool_w90_sweep.py) showed that
+    #:
+    #:   * the archived outer window (-50..50) is essentially "everything" and
+    #:     is what kept 5 endpoints usable;
+    #:   * an E_F-relative outer window (E_F-25 .. E_F+45) destroyed the orbital
+    #:     partition on 10/10 channels -- including cells that were correct
+    #:     before -- so narrowing the outer window is not a safe knob;
+    #:   * anchoring the frozen window on the d manifold
+    #:     ([min_k E(num_wann) - 12, min_k E(num_wann)]) fixed a Zr 10/Cr 8 and
+    #:     a Hf 28/Cr 8 orbital-partition defect and rescued 3 unconverged
+    #:     cells, but regressed FCC-Cr-Al-4 from converged at 868 iterations to
+    #:     the 2000-iteration cap.
+    #:
+    #: So the frozen window is the knob that matters, and it is per-cell: the
+    #: right value depends on where the d manifold sits, which the replay sweep
+    #: computes from the archived .eig.  Left at the archived values here so a
+    #: caller that has not measured its own cell keeps the known-good recipe.
+    dis_win_min: float = -50.0
+    dis_win_max: float = 50.0
+    dis_froz_min: float = -10.0
+    dis_froz_max: float = 10.0
     dis_num_iter: int = 2000
     dis_conv_tol: float = 1e-6
+    #: Mixing ratio for the disentanglement iterations.  None = wannier90's
+    #: default (0.5).  It is a numerical knob, but not a neutral one: on
+    #: FCC-Cr-Zr-4 the default 0.5 drifted into a subspace whose TB2J moments
+    #: came out with the wrong sign, and 0.7 landed on the right one.
+    #:
+    #: This field exists because the recipe resolved it and nobody wrote it:
+    #: ``Recipe.resolve`` returned ``dis_mix_ratio: 0.7``, ``build_worker``
+    #: did ``setattr(generator, "dis_mix_ratio", 0.7)`` -- which on a dataclass
+    #: with no such field just attaches an unused attribute -- and the win
+    #: writer never emitted the key.  Job 63672 ran at 0.500 while the log said
+    #: the recipe was applied.
+    dis_mix_ratio: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -183,6 +231,98 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
             "set the `elements` list."
         )
 
+    @staticmethod
+    def _restore_site_order(refined: Structure, original: Structure) -> Structure:
+        """Return ``refined`` re-permuted into ``original``'s site order.
+
+        ``SpacegroupAnalyzer.get_refined_structure()`` reorders sites -- it
+        iterates species and then the symmetry-equivalent orbits within each
+        species, so a POSCAR written as ``Cr Hf`` comes back as ``Hf Cr``.
+        Verified on 6 of the 12 admitted endpoints (BCC-Cr-Hf-2, BCC-Cr-Ti-2,
+        BCC-Cr-Zr-2, FCC-Cr-Al-4, FCC-Cr-Hf-4, FCC-Cr-Nb-4); the other six
+        already agree with the refinement and come back untouched.
+
+        The permutation matters because the site list is the index that every
+        per-site quantity hangs off: a per-site ``MAGMOM``, a site index in
+        ``site_to_sublattice``, the ``POSCAR`` line a relaxed moment is pasted
+        onto.  ``Structure`` equality ignores order, so this is silent.
+
+        Each original site claims the nearest same-species refined site by
+        minimum-image distance; a refined site can be claimed only once.  If
+        any original site finds no counterpart (the refinement changed the
+        cell, not just its order) the refinement is returned as-is -- the
+        caller's atom-count guard is the only contract here.
+
+        Site properties (notably ``magmom``) are taken from ``original`` in
+        original order.  ``get_refined_structure`` drops them unless asked, and
+        the per-site ``magmom`` is what carries an antiferromagnetic start into
+        the INCAR; losing it silently turns an AFM endpoint ferromagnetic.
+        """
+        remaining = list(range(len(refined)))
+        order: list[int] = []
+        for site in original:
+            symbol = site.species_string
+            best: tuple[float, int] | None = None
+            for index in remaining:
+                candidate = refined[index]
+                if candidate.species_string != symbol:
+                    continue
+                distance = refined.lattice.get_distance_and_image(
+                    site.frac_coords, candidate.frac_coords
+                )[0]
+                if best is None or distance < best[0]:
+                    best = (distance, index)
+            if best is None:
+                log.debug(
+                    "Cannot restore site order: %s site %s has no counterpart in "
+                    "the refined structure; keeping the refined order",
+                    symbol,
+                    site.frac_coords,
+                )
+                return refined
+            remaining.remove(best[1])
+            order.append(best[1])
+        site_properties: dict[str, list[Any]] = {
+            key: list(original.site_properties[key]) for key in original.site_properties
+        }
+        for key in refined.site_properties:
+            if key not in site_properties:
+                site_properties[key] = [
+                    refined[index].properties[key] for index in order
+                ]
+        return Structure(
+            refined.lattice,
+            [refined[index].species for index in order],
+            [refined[index].frac_coords for index in order],
+            site_properties=site_properties or None,
+            coords_are_cartesian=False,
+        )
+
+    def _with_moments(self, structure: Structure) -> Structure:
+        """Attach ``self.moments`` as a per-site ``magmom`` property.
+
+        pymatgen's INCAR writer prefers ``site.properties["magmom"]`` over the
+        element-keyed ``MAGMOM`` dict, so this is what actually reaches VASP.
+        An element-keyed dict cannot express an antiferromagnet: both sites of
+        a Cr-Cr cell carry the same element, so ``{"Cr": 3.0}`` gives
+        ``2*3.0`` and the SCF relaxes to the ferromagnetic state regardless of
+        what the recipe asked for.
+
+        The length is checked rather than broadcast: a silently truncated or
+        padded list would put a moment on the wrong site, which is exactly the
+        failure mode a per-site start is here to avoid.
+        """
+        moments = list(self.moments or [])
+        if len(moments) != len(structure):
+            raise ValueError(
+                f"moments has {len(moments)} entries but the structure has "
+                f"{len(structure)} sites; per-site moments must be given in "
+                "POSCAR site order, one per site"
+            )
+        tagged = structure.copy()
+        tagged.add_site_property("magmom", [float(value) for value in moments])
+        return tagged
+
     def _symmetrize_structure(self, structure: Structure) -> Structure:
         """Snap a near-symmetric lattice to the detected spacegroup symmetry.
 
@@ -248,7 +388,15 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
                     f"{structure.lattice.abc} / {structure.lattice.angles} -> "
                     f"{refined.lattice.abc} / {refined.lattice.angles}"
                 )
-            return refined
+            before = [site.species_string for site in structure]
+            restored = self._restore_site_order(refined, structure)
+            after = [site.species_string for site in restored]
+            if before != after:
+                log.debug(
+                    f"Restored site order after symmetrization at "
+                    f"symprec={symprec}: {before} -> {after}"
+                )
+            return restored
         log.debug("No symmetry refinement preserved the cell; using structure as-is")
         return structure
 
@@ -280,12 +428,16 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
         lines = [
             f"num_wann = {num_wann}",
             f"num_bands = {num_bands}",
-            "dis_win_min = -50",
-            "dis_win_max = 50",
-            "dis_froz_min = -10",
-            "dis_froz_max = 10",
+            f"dis_win_min = {self.dis_win_min:g}",
+            f"dis_win_max = {self.dis_win_max:g}",
+            f"dis_froz_min = {self.dis_froz_min:g}",
+            f"dis_froz_max = {self.dis_froz_max:g}",
             f"dis_num_iter = {self.dis_num_iter}",
             f"dis_conv_tol = {self.dis_conv_tol:g}",
+        ]
+        if self.dis_mix_ratio is not None:
+            lines.append(f"dis_mix_ratio = {self.dis_mix_ratio:g}")
+        lines += [
             "begin projections",
         ]
         lines.extend(f"{el}: s,p,d" for el in elements)
@@ -322,15 +474,36 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
         """
         if structure is None:
             structure = self.structure
-        # Snap the R3-relaxed lattice to the detected spacegroup so wannier90's
-        # k-mesh setup sees a clean, symmetric grid (see _symmetrize_structure).
-        structure = self._symmetrize_structure(structure)
-        num_wann = self.get_num_wann(structure)
+        # The k-mesh setup needs the symmetrized cell (see
+        # _symmetrize_structure).  get_wannier90_win_string applies it itself
+        # so the win is always built from the symmetrized cell; symmetrization
+        # is idempotent, so the second call just returns its input.
+        sym_structure = self._symmetrize_structure(structure)
+        self.symmetrized_structure = sym_structure
+        if self.moments is not None:
+            sym_structure = self._with_moments(sym_structure)
+        num_wann = self.get_num_wann(sym_structure)
 
-        win_string = self.get_wannier90_win_string(structure=structure, num_wann=num_wann)
+        win_string = self.get_wannier90_win_string(structure=sym_structure, num_wann=num_wann)
+        base_settings = dict(self.user_incar_settings)
+        if self.moments is not None:
+            # pymatgen's MAGMOM writer checks the element-keyed dict FIRST and
+            # only falls back to site.properties["magmom"] when the dict has no
+            # truthy entry for that element.  Leaving the dict in place would
+            # therefore override the per-site list it is meant to replace.
+            base_settings.pop("MAGMOM", None)
+
+        # The two representations must never coexist.  With a per-site list the
+        # dict is gone (above); with a dict, reject a list built through any
+        # other route, because pymatgen would silently prefer the dict and put a
+        # ferromagnetic start on an antiferromagnetic recipe.
+        assert_single_magmom_source(
+            {"MAGMOM": base_settings.get("MAGMOM", self.user_incar_settings.get("MAGMOM"))}
+        )
+
         merged_incar = {
             **W90_INCAR_DEFAULTS,
-            **self.user_incar_settings,
+            **base_settings,
             "NUM_WANN": num_wann,
             "NBANDS": self.get_num_bands(num_wann),
             # Quoted: VASP reads everything between the quotes as one multi-line
@@ -342,7 +515,7 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
         self.user_incar_settings = merged_incar
         try:
             input_set = super().get_input_set(
-                structure=structure,
+                structure=sym_structure,
                 prev_dir=prev_dir,
                 potcar_spec=potcar_spec,
             )
@@ -353,7 +526,7 @@ class Tb2jInputSetGenerator(VaspInputGenerator):
         log.debug(
             f"wannier90.win body sent via WANNIER90_WIN (num_wann={num_wann}, "
             f"num_bands={self.get_num_bands(num_wann)}, "
-            f"projections={self._projection_elements(structure)})"
+            f"projections={self._projection_elements(sym_structure)})"
         )
 
         return input_set

@@ -656,17 +656,44 @@ def derive_magnetic_observables(
         if eigen is not None:
             observable["eigenvalues"] = [float(value) for value in eigen[0]]
 
+    # The Wannier gates.  ``wannier_quality`` is written by
+    # ``htvasp.tb2j.jobs.inspect_wannier_quality``; it is absent for artifacts
+    # built from a bare exchange.out, where it cannot be checked -- and that
+    # unknown must not read as "pass".
+    wannier = data.get("wannier_quality")
+    wannier_known = isinstance(wannier, dict)
+    wannier_ok = bool(wannier_known and wannier.get("ok"))
+    # Three-valued on purpose:
+    #   True  -- both gates were checked and passed
+    #   False -- checked and failed; never production-ready
+    #   None  -- not recorded (artifact built from a bare exchange.out)
+    # ``None`` keeps the pre-existing behaviour so a caller that only has an
+    # exchange.out is not silently downgraded, but it is recorded explicitly
+    # (``wannier_gates_passed = None`` + a ``production_blocked_by`` entry) so a
+    # downstream consumer that cares can refuse it.  Only an explicit failure
+    # blocks production here.
+    wannier_failed = wannier_known and not wannier_ok
+
     audit = {
         "contract_status": (
             "raw_reader_only" if not context_supplied else observable["status"]
         ),
         "production_ready": bool(
-            context_supplied and observable["status"] in {"computed", "nonmagnetic", "not_applicable"}
+            context_supplied
+            and observable["status"] in {"computed", "nonmagnetic", "not_applicable"}
+            and not wannier_failed
         ),
+        "wannier_quality": wannier if wannier_known else None,
+        # None means "not recorded", NOT "passed".
+        "wannier_gates_passed": wannier_ok if wannier_known else None,
         "review_required": bool(
             not context_supplied
             or observable["status"] not in {"computed", "nonmagnetic", "not_applicable"}
             or warnings
+            # A failed Wannier gate always needs review: an unconverged
+            # subspace or a mis-assigned orbital set makes the site attribution
+            # of J wrong, which is not visible in the matrix itself.
+            or wannier_failed
         ),
         "verified_checks": [
             "magnetic contract schema version recorded",
@@ -685,6 +712,22 @@ def derive_magnetic_observables(
         audit["verified_checks"].append("anisotropic tensor warning recorded")
     if trace.get("lambda_max_meV") is not None:
         audit["verified_checks"].append("MFA temperature conversion and lambda_max recorded")
+
+    if wannier_known:
+        audit["verified_checks"].append(
+            "Wannier disentanglement convergence and per-atom orbital "
+            "partition checked"
+        )
+    blocked: list[str] = []
+    if not wannier_known:
+        blocked.append(
+            "Wannier quality not recorded (artifact built without the "
+            "2-w90_static directory), so the convergence and orbital-partition "
+            "gates are unverified"
+        )
+    elif not wannier_ok:
+        blocked.extend(wannier.get("issues") or ["Wannier quality gate failed"])
+    audit["production_blocked_by"] = blocked
     return observable, audit
 
 

@@ -42,6 +42,55 @@ from htvasp.workflows.base import Worker
 log = logging.getLogger(__name__)
 
 
+#: INCAR keys that only mean something to the Wannier90 interface.  The R3
+#: relaxation runs before it and does not read wannier90.win at all, so VASP
+#: rejects them outright:  observed on job 63670, where the SCDM experiment's
+#: ``CUTOFF_MU`` reached the relax INCAR and VASP aborted with
+#: ``Error reading item CUTOFF_MU from file INCAR ... IERR= 5``.
+#:
+#: ``ISYM`` is deliberately NOT in this list: it is a legitimate relax tag, and
+#: the relax step already overrides it to 1 below.
+W90_ONLY_INCAR_KEYS = frozenset(
+    {
+        "LSCDM",
+        "CUTOFF_MU",
+        "CUTOFF_SIGMA",
+        "CUTOFF_TYPE",
+        "LOCPROJ",
+        "LWRITE_WANPROJ",
+        "NUM_WANN",
+    }
+)
+
+
+def _relax_incar_without_element_magmom(
+    global_incar: dict[str, Any], moments: list[float] | None
+) -> dict[str, Any]:
+    """Strip settings the R3 relaxation must not inherit.
+
+    Two separate reasons, both with a measured failure behind them:
+
+    * the element-keyed ``MAGMOM`` is dropped when a per-site list is in use.
+      pymatgen's INCAR writer consults ``user_incar_settings["MAGMOM"]`` FIRST
+      and only falls back to ``site.properties["magmom"]`` when that dict has no
+      truthy entry for the element.  Leaving the element dict in place silently
+      overrides the per-site list it is meant to replace -- verified:
+      ``{"Cr": 3.0}`` + site moments ``[3.0, -3.0]`` writes ``2*3.0``.
+    * the Wannier90-only keys are dropped always (``W90_ONLY_INCAR_KEYS``).
+      They are carried in ``global_incar`` because the *W90 step* needs them,
+      but the relaxation VASP run does not know them.
+    """
+
+    settings = {
+        key: value
+        for key, value in global_incar.items()
+        if key not in W90_ONLY_INCAR_KEYS
+    }
+    if moments is not None:
+        settings.pop("MAGMOM", None)
+    return settings
+
+
 class Tb2jWorker(Worker):
     """Worker for TB2J magnetic exchange calculations.
 
@@ -97,6 +146,7 @@ class Tb2jWorker(Worker):
         kpoints: tuple = (8, 8, 8),
         ntasks: int = 32,
         magnetic_context: dict[str, Any] | None = None,
+        moments: list[float] | None = None,
         **kwargs,
     ):
         # Initialize base Worker
@@ -114,6 +164,10 @@ class Tb2jWorker(Worker):
         self.num_wann = num_wann
         self.ntasks = ntasks
         self.magnetic_context = normalize_magnetic_context(magnetic_context)
+        # Per-site starting moments, in POSCAR site order.  None = fall back to
+        # the element-keyed MAGMOM in global_incar, which cannot express an
+        # antiferromagnetic start or a non-zero moment on a non-Cr sublattice.
+        self.moments = list(moments) if moments is not None else None
 
         # R3 structural relaxation (single RelaxMaker: R3). A double relax
         # (R3 -> R3) is redundant for TB2J - the exchange parameters only need
@@ -133,7 +187,9 @@ class Tb2jWorker(Worker):
                 # values away from the verified benchmark.
                 user_kpoints_settings=Kpoints.gamma_automatic(kpts=self.kpoints),
                 user_incar_settings={
-                    **self.global_incar,
+                    **_relax_incar_without_element_magmom(
+                        self.global_incar, self.moments
+                    ),
                     "ISTART": 1,
                     "ISIF": 3,
                     "LWAVE": True,
@@ -195,6 +251,7 @@ class Tb2jWorker(Worker):
                 num_wann=self.num_wann,
                 kpoints_grid=self.kpoints,
                 ntasks=self.ntasks,
+                moments=self.moments,
                 user_potcar_functional=self.potcar_functional,
                 user_incar_settings={
                     **self.global_incar,
@@ -218,16 +275,27 @@ class Tb2jWorker(Worker):
                     "KPAR": 1,
                     # PEAD (used by the Wannier90 interface) requires NCORE=1
                     "NCORE": 1,
-                    # wannier90 requires the full-BZ k-point grid, so ISYM=0
-                    # (no symmetry reduction; the SCF uses all 8x8x8 k-points).
-                    # ISYM=1 would compress the mesh (~50 vs 512 k-points),
-                    # which is harmful for wannier90 and, on high-symmetry
-                    # structures (e.g. BCC Fe), triggers the VASP internal
-                    # error "mkpoints_change.F:794: number of G-vector changed
-                    # in star ..." that corrupts vasprun.xml and aborts the
-                    # flow. R3 keeps ISYM=1 to match the verified baseline
+                    # wannier90 requires the full-BZ k-point grid, so the
+                    # default is ISYM=0 (no symmetry reduction; the SCF uses all
+                    # 8x8x8 k-points).  ISYM=1 would compress the mesh (~50 vs
+                    # 512 k-points), which is harmful for wannier90 and, on
+                    # high-symmetry structures (e.g. BCC Fe), triggers the VASP
+                    # internal error "mkpoints_change.F:794: number of G-vector
+                    # changed in star ..." that corrupts vasprun.xml and aborts
+                    # the flow.  R3 keeps ISYM=1 to match the verified baseline
                     # structure.
-                    "ISYM": 0,
+                    #
+                    # WHY THIS IS NOT A HARD CODE: ISYM=0 also switches off
+                    # charge-density and force symmetrisation (VASP wiki, ISYM),
+                    # so symmetry-equivalent sites are free to diverge during
+                    # the SCF -- which is what the project's symmetry gate sees
+                    # on 5 endpoints (up to 1.076 muB between three equivalent
+                    # Cr in FCC-Ta-Cr-4).  ISYM=2 keeps the symmetrisation
+                    # (wiki: "more efficient, memory conserving") and is the
+                    # candidate experiment.  A caller that sets ISYM in
+                    # ``global_incar`` therefore wins, and this value is only
+                    # the fallback.
+                    "ISYM": self.global_incar.get("ISYM", 0),
                     "NSW": 0,
                     "IBRION": -1,
                     "NELM": 200,
@@ -269,6 +337,14 @@ class Tb2jWorker(Worker):
         # the VASP task doc (structure, dir_name, ...). The W90->TB2J flow is
         # added as a nested child flow: jobs cannot be shared between flows, so
         # the tb2j jobs must stay inside their own child flow.
+        # The R3 step needs the same per-site start: its generator no longer
+        # carries the element-keyed MAGMOM (see
+        # _relax_incar_without_element_magmom), so without this property
+        # pymatgen would fall back to its own element defaults, which is
+        # neither the recipe's start nor the fallback dict.
+        if self.moments is not None:
+            structure = structure.copy()
+            structure.add_site_property("magmom", list(self.moments))
         relax_job = self.relax_maker.make(structure, prev_dir)
         tb2j_flow = self.tb2j_maker.make(
             relax_job.output.structure,

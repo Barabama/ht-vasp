@@ -17,6 +17,7 @@ from jobflow import job
 from pymatgen.core import Structure
 from pymatgen.io.vasp.outputs import Vasprun
 
+from htvasp.tb2j.input_set import ORBITALS_PER_ATOM
 from htvasp.tb2j.magnetic_contract import (
     canonicalize_tb2j_result as _v2_canonicalize_tb2j_result,
 )
@@ -246,6 +247,230 @@ def get_efermi(prev_dir: str | Path) -> float | None:
     except Exception as exc:  # noqa: BLE001 - report and fall back
         log.warning(f"Failed to read efermi from {vasprun_path}: {exc}")
         return None
+
+
+def inspect_wannier_quality(
+    prev_dir: str | Path,
+    num_wann: int | None = None,
+) -> dict[str, Any]:
+    """Check the two gates an LKAG exchange run actually depends on.
+
+    TB2J interpolates J through the Wannier Hamiltonian, so a Wannier90 run
+    has to pass BOTH:
+
+    1. ``Disentanglement convergence criteria satisfied`` -- otherwise the
+       subspace is still moving and Omega_I has not settled; and
+    2. every atom getting the same number of Wannier functions
+       (``ORBITALS_PER_ATOM`` each).  A converged run can still mis-assign
+       orbitals: FCC-Cr-Hf-4 spin 1 converged in 604 iterations yet handed
+       28 functions to Hf and 8 to Cr, so TB2J's "Hf" carried Cr d-character
+       and the site the J matrix is attributed to is simply wrong.
+
+    Gate 2 is the one that has no other guard anywhere in the pipeline -- the
+    magnetic contract checks the exchange matrix, not where the orbitals sit --
+    so a bad run otherwise leaves the artifact marked ``production_ready``.
+
+    Returns a dict with ``converged`` (per spin), ``partition`` (element ->
+    count, per spin), ``partition_ok``, and ``issues`` (human-readable).  All
+    fields are None/empty when the files cannot be found, which is reported as
+    an issue rather than silently passed.
+    """
+
+    directory = Path(prev_dir)
+    issues: list[str] = []
+    report: dict[str, Any] = {"converged": {}, "partition": {}, "issues": []}
+
+    for spin in (1, 2):
+        wout = directory / f"wannier90.{spin}.wout"
+        if not wout.is_file():
+            issues.append(f"wannier90.{spin}.wout missing")
+            report["converged"][spin] = None
+            continue
+        text = wout.read_text(errors="replace")
+        if "Disentanglement convergence criteria satisfied" in text:
+            report["converged"][spin] = True
+        elif "Disentanglement convergence criteria not satisfied" in text:
+            report["converged"][spin] = False
+            issues.append(
+                f"spin {spin}: disentanglement hit the iteration cap without "
+                "meeting dis_conv_tol; the Wannier subspace is not converged"
+            )
+        else:
+            report["converged"][spin] = None
+            issues.append(f"spin {spin}: no disentanglement verdict in the .wout")
+
+    symbols = _site_symbols_from_poscar(directory / "POSCAR")
+    if symbols:
+        counts = _wannier_centres_per_element(directory, symbols)
+        report["partition"] = counts
+        expected: dict[str, int] = {}
+        for symbol in symbols:
+            expected[symbol] = expected.get(symbol, 0) + ORBITALS_PER_ATOM
+        mismatched = {
+            symbol: (counts.get(symbol, 0), need)
+            for symbol, need in expected.items()
+            if counts.get(symbol, 0) != need
+        }
+        report["expected"] = expected
+        report["partition_ok"] = not mismatched
+        if mismatched:
+            detail = ", ".join(
+                f"{symbol} {got}/{need}" for symbol, (got, need) in mismatched.items()
+            )
+            issues.append(
+                f"Wannier functions are not one-per-orbital-per-atom "
+                f"({detail}); TB2J will attribute J to the wrong sites"
+            )
+    else:
+        report["partition_ok"] = None
+        issues.append("POSCAR missing; orbital partition not checked")
+
+    report["issues"] = issues
+    report["ok"] = (
+        all(value is True for value in report["converged"].values())
+        and report.get("partition_ok") is True
+        and not issues
+    )
+    return report
+
+
+def _site_symbols_from_poscar(path: Path) -> list[str] | None:
+    """Per-site species from a POSCAR, in site order."""
+
+    if not path.is_file():
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    if len(lines) < 7:
+        return None
+    symbols = lines[5].split()
+    try:
+        counts = [int(value) for value in lines[6].split()]
+    except ValueError:
+        return None
+    return [symbol for symbol, count in zip(symbols, counts) for _ in range(count)]
+
+
+def _wannier_centres_per_element(
+    directory: Path, symbols: list[str]
+) -> dict[str, int]:
+    """How many Wannier centres sit closest to each element, per spin.
+
+    Reimplements ``TB2J.utils.auto_assign_wannier_to_atom``: assign each centre
+    to the nearest site by minimum-image Cartesian distance.  ``_centres.xyz``
+    holds the Wannier centres AND the atom lines in one frame, so the atom
+    lines (the last ``len(symbols)``) must not be counted as centres.
+    """
+
+    counts: dict[str, int] = {}
+    positions = _site_fractional_from_poscar(directory / "POSCAR")
+    cell = _lattice_from_poscar(directory / "POSCAR")
+    if positions is None or cell is None:
+        return counts
+    # Spin 1 only.  Both spin channels write a full ORBITALS_PER_ATOM set over
+    # the same atoms, so summing them doubles every count (a correct 9/9 run
+    # reads as 18/18).  Checking spin 1 is what the site attribution of J
+    # depends on; spin 2 carries the same structure by construction.
+    for spin in (1,):
+        path = directory / f"wannier90.{spin}_centres.xyz"
+        if not path.is_file():
+            continue
+        lines = path.read_text(errors="replace").splitlines()
+        if len(lines) < 3:
+            continue
+        try:
+            declared = int(lines[0].split()[0])
+        except (IndexError, ValueError):
+            declared = len(lines) - 2
+        n_centres = max(0, declared - len(symbols))
+        for line in lines[2 : 2 + n_centres]:
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            try:
+                cart = (float(fields[1]), float(fields[2]), float(fields[3]))
+            except ValueError:
+                continue
+            frac = _cartesian_to_fractional(cart, cell)
+            best: tuple[float, str] | None = None
+            for site, symbol in zip(positions, symbols):
+                residual = [
+                    frac[i] - site[i] - round(frac[i] - site[i]) for i in range(3)
+                ]
+                cart_res = [
+                    sum(residual[j] * cell[j][i] for j in range(3)) for i in range(3)
+                ]
+                distance = math.sqrt(sum(value * value for value in cart_res))
+                if best is None or distance < best[0]:
+                    best = (distance, symbol)
+            if best is not None:
+                counts[best[1]] = counts.get(best[1], 0) + 1
+    return counts
+
+
+def _site_fractional_from_poscar(path: Path) -> list[tuple[float, float, float]] | None:
+    if not path.is_file():
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    if len(lines) < 8:
+        return None
+    try:
+        counts = [int(value) for value in lines[6].split()]
+    except ValueError:
+        return None
+    coords: list[tuple[float, float, float]] = []
+    for line in lines[8 : 8 + sum(counts)]:
+        fields = line.split()
+        if len(fields) < 3:
+            return None
+        coords.append((float(fields[0]), float(fields[1]), float(fields[2])))
+    return coords
+
+
+def _lattice_from_poscar(path: Path) -> list[list[float]] | None:
+    if not path.is_file():
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    if len(lines) < 5:
+        return None
+    try:
+        scale = float(lines[1].split()[0])
+        return [
+            [float(value) * scale for value in lines[index].split()[:3]]
+            for index in (2, 3, 4)
+        ]
+    except (ValueError, IndexError):
+        return None
+
+
+def _cartesian_to_fractional(
+    point: tuple[float, float, float], cell: list[list[float]]
+) -> tuple[float, float, float]:
+    """Solve ``x = f_a a + f_b b + f_c c`` (Cramer's rule on a row-vector cell)."""
+
+    a, b, c = cell[0], cell[1], cell[2]
+    det = (
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    )
+    if abs(det) < 1e-12:
+        return (0.0, 0.0, 0.0)
+    f_a = (
+        point[0] * (b[1] * c[2] - b[2] * c[1])
+        - point[1] * (b[0] * c[2] - b[2] * c[0])
+        + point[2] * (b[0] * c[1] - b[1] * c[0])
+    ) / det
+    f_b = (
+        a[0] * (point[1] * c[2] - point[2] * c[1])
+        - a[1] * (point[0] * c[2] - point[2] * c[0])
+        + a[2] * (point[0] * c[1] - point[1] * c[0])
+    ) / det
+    f_c = (
+        a[0] * (b[1] * point[2] - b[2] * point[1])
+        - a[1] * (b[0] * point[2] - b[2] * point[0])
+        + a[2] * (b[0] * point[1] - b[1] * point[0])
+    ) / det
+    return (f_a, f_b, f_c)
 
 
 def run_wann2j(
@@ -538,8 +763,15 @@ def tb2j_solve(
     if num_atoms is None and parsed["atom_moments"]:
         num_atoms = len(parsed["atom_moments"])
 
+    # The two gates that decide whether J means anything.  Gate 2 (orbital
+    # partition) has no other guard in the pipeline, so it is recorded here and
+    # consumed by the canonicaliser's audit block.
+    wannier_quality = inspect_wannier_quality(prev_dir, num_wann)
+    warnings.extend(wannier_quality["issues"])
+
     canonical = canonicalize_tb2j_result(
         {
+            "wannier_quality": wannier_quality,
             "exchange_out_path": parsed["exchange_out_path"],
             "efermi": efermi,
             "num_atoms": num_atoms,
