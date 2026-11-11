@@ -10,8 +10,22 @@ $F(V,T)$，再做准谐分析得到 $G(T)$、$V(T)$ 和 EOS。
 |                  | QhaWorker                                  | DfptQhaWorker                                        |
 | ---------------- | ------------------------------------------ | ---------------------------------------------------- |
 | 力常数来源       | 有限位移（phonopy 生成位移，逐个静态计算） | VASP DFPT 的 Hessian（`vasprun.xml`）              |
-| 超胞上的计算次数 | 3N 个位移（对称约化后）                    | 每个体积 1 次                                        |
+| 超胞上的计算次数 | 3N 个位移（对称约化后）                    | 每体积 1–3 次（见下）                                |
 | 超胞             | atomate2 `PhononMaker` 生成              | **phonopy 自己的超胞**（顺序必须一致，见 §6） |
+
+`IBRION=8` 用对称性约化扰动，所以 DFPT 的超胞上的计算次数不是固定值。
+在 40 个归档端基上实测（三个独立信号 `Linear response progress`、
+`Degree of freedom:`、`force on displaced ion` 逐一一致）：
+
+| 超胞原子 | 端基类型 | 实测扰动数 | 例 |
+|---:|---|---:|---|
+| 16 | 同元素 A=A（B2 胞） | **1** | BCC-Nb-Nb-2 |
+| 16 | 异元素 B2 | **2** | BCC-Al-Cr-2 |
+| 32 | 同元素 A=A（L1_2 胞） | **1** | FCC-Al-Al-4 |
+| 32 | 异元素 L1_2 | **3** | FCC-Al-Ta-4 |
+
+即每个**不等价位点**贡献 3 个方向、由对称性消去多余方向。老版本的"每个体积 1 次"
+只对 A=A 端基成立，对异元素端基少报了 2–3 倍。
 
 ## 2. 流程图
 
@@ -99,8 +113,12 @@ python main_dfpt_qha.py -n BCC-Ta-Ta-2 --check
   与 phonopy 的约化位移列表无关）；缺失时回退 DYNMAT 文本回放。两者在归档
   算例上对称化后一致到 2.4e-9 eV/Å²。
 - **求和规则**：原始 Hessian 的 ASR 残差可达 1e-2（健康）到 0.36（损坏）。
-  collector 在残差 ≤ 0.1 时施加平移不变 + 置换对称修正，并把修正前后残差写进
-  provenance；超过 0.1 不修正、原样交给分类作业判 `numerical_unresolved`。
+  collector 在残差 ≤ **0.15** 时施加平移不变 + 置换对称修正，并把修正前后残差写进
+  provenance；超过 0.15 不修正、原样交给分类作业判 `numerical_unresolved`。
+  阈值由 `stability.py` 的 `ASR_CORRECTION_MAX_REL` 定义。**它曾在 2026-10-26
+  从 0.1 提到 0.15**：192 个归档体积中修正前残差中位数 2.9e-3，0.10–0.12 区间
+  只有一个（FCC-Nb-Ta-4 体积 7，0.1203），次高 0.0942 且修正后降到 6e-16——
+  0.1 在切掉好矩阵；0.36 这个阈值要排除的值仍远在界外。
 - **原子顺序**：DFPT 作业必须跑在 `phonopy.supercell` 上（`supercell_structure`），
   分类作业再做一次 ordering 断言。pymatgen 的 `make_supercell` 顺序不同，
   跨顺序挂载力常数仍会给出"看起来合理"的频率。
@@ -112,8 +130,12 @@ python main_dfpt_qha.py -n BCC-Ta-Ta-2 --check
 
 ## 7. 已知限制
 
-- 2×2×2 超胞只能精确表示有限个 q 点；通过判定**不证明**非公度 q 稳定。
-  产物里 `supercell_convergence: not_checked` 明说了这一点。
+- 2×2×2 超胞只能精确表示有限个 q 点（q ∈ {0, 1/2}³）；通过判定**不证明**
+  非公度 q 稳定。产物里的 `supercell_convergence: not_checked` 是一个
+  **覆盖率声明**：它说的是"超胞的 q 覆盖范围只到公度点"，**不是**"超胞已收敛、
+  只是没检查"。字段名容易被读成后者，读 JSON 时不要误解。
+  真正的非公度检查在 `mesh_diagnostics`：dense mesh 的最小频率若低于
+  `MESH_SOFT_SUSPECT_TOL_THz` 就在 `incommensurate_soft_mode_suspected` 里报出。
 - 边缘软模只记录 `confirmation_required`，**不会**自动发起更大超胞的确认。
 - `analyze_dfpt_qha` 输出的 `equilibrium_volume_angstrom3` 是采样体积上的
   argmin，**阶梯状**。连续曲线由 `continuous_thermal_eos` 给出：每个温度对

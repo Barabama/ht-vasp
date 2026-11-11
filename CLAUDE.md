@@ -1,471 +1,165 @@
-# ht-vasp: High-Throughput VASP Workflows for Multi-Principal Element Alloys
+# ht-vasp — 高通量 VASP 工作流（atomate2/jobflow）
 
-## Description
+给 AI 的操作指南。架构叙述见 [docs/项目架构说明.md](/nfs_hdd/2025/gaominliang/ht-vasp/docs/项目架构说明.md)，
+自定义 workflow 写法见 [docs/自定义atomate2工作流.md](/nfs_hdd/2025/gaominliang/ht-vasp/docs/自定义atomate2工作流.md)。
+本文件只写"做任务时立刻要用的入口、约束和坑"。
 
-`ht-vasp` is a Python framework for building, running, and managing high-throughput first-principles calculations using VASP (Vienna Ab initio Simulation Package) with a focus on Multi-Principal Element Alloys (MPEAs) and CALPHAD thermodynamic modeling. It wraps atomate2/jobflow makers into reusable `Worker` classes that handle VASP job execution locally or via Slurm, with built-in resume support and result persistence.
-
-The framework supports these workflow types:
-- **Relax**: Two-step structural relaxation (R7 volume + R3 full)
-- **Static**: Relaxation followed by static self-consistent calculation
-- **NSCF**: Non-self-consistent DOS + band structure calculations
-- **QHA**: Quasi-Harmonic Approximation from finite-displacement phonons
-- **DFPT-QHA**: Quasi-Harmonic Approximation from VASP DFPT (IBRION=8), with an
-  exact-commensurate-q stability verdict carried into the artifact
-- **OJ** (OstravaJ): Magnetic exchange coupling J and Curie temperature calculations
-- **TB2J**: Magnetic exchange via TB2J
-- **SQS-mixing**: Special-quasirandom-structure mixing workflows
-
-It also includes post-processing scripts for CALPHAD thermodynamic fitting (Birch-Murnaghan EOS, SGTE polynomial Gibbs free energy fitting) and electronic structure visualization.
-
-## Directory Structure
-
-```
-ht-vasp/                          # Project root
-├── pyproject.toml                # Package configuration, dependencies
-├── CLAUDE.md                     # Current file — AI assistant guidance
-├── .env                          # Environment variables (MP_API_KEY)
-├── .gitignore
-├── LICENSE                       # MIT License
-├── README.md                     # (not present as file, referenced in pyproject.toml)
-│
-├── htvasp/                       # Main Python package
-│   ├── __init__.py
-│   ├── workflows/                # Worker implementations (the main abstraction)
-│   │   ├── __init__.py           # Exports all workers
-│   │   ├── base.py               # Worker base class — core framework
-│   │   ├── relax.py              # RelaxWorker — structural relaxation
-│   │   ├── static.py             # StaticWorker — static calculation
-│   │   ├── nscf.py               # NscfWorker — DOS + band structure
-│   │   ├── qha.py                # QhaWorker — quasi-harmonic approximation
-│   │   ├── dfpt_qha.py           # DfptQhaWorker — DFPT phonons + QHA
-│   │   ├── tb2j.py               # Tb2jWorker — magnetic exchange via TB2J
-│   │   ├── sqs_mixing.py         # SqsMixingWorker — SQS mixing
-│   │   └── oj.py                 # OJWorker — magnetic exchange
-│   ├── dfpt_qha/                 # DFPT-QHA sub-package
-│   │   ├── __init__.py
-│   │   ├── input_set.py          # DfptInputSetGenerator / DfptRelaxSetGenerator
-│   │   ├── jobs.py               # collector, validator, makers
-│   │   ├── flow_jobs.py          # dynamic per-volume chain, stability gate
-│   │   ├── maker.py              # DfptQhaMaker
-│   │   ├── phonons.py            # ordering-safe phonopy construction
-│   │   ├── stability.py          # tier-A checks + tier-B soft-mode report
-│   │   ├── input_audit.py        # custodian original-vs-actual audit
-│   │   ├── qha.py                # F(V,T), EOS, G(T)
-│   │   └── task_doc.py           # DfptTaskDoc
-│   ├── utils/
-│   │   ├── __init__.py
-│   │   ├── local.py              # run_locally_custom — custom jobflow local runner with resume
-│   │   └── local_old.py          # Older simplified run_locally implementation
-│   ├── slurm/
-│   │   ├── __init__.py
-│   │   └── manager.py            # SlurmConfig + SlurmJobManager — sbatch wrapper
-│   ├── oj/                       # OstravaJ magnetic exchange sub-package
-│   │   ├── __init__.py
-│   │   ├── input_set.py          # OJInputSetGenerator — VASP input for OJ
-│   │   ├── jobs.py               # oj_generate, create_flip_jobs, oj_solve
-│   │   ├── maker.py              # OJMaker — atomate2-style Maker
-│   │   ├── task_doc.py           # OJResult — Pydantic output schema
-│   │   ├── scan_supercell.py     # Supercell parameter space scanner
-│   │   └── supercell_suggest.py  # Supercell size suggestion heuristic
-│   └── model/
-│       ├── __init__.py
-│       └── endmember.py          # Endmember — fetch/build structures from Materials Project
-│
-├── ostravaj/                     # OstravaJ magnetic exchange tool (MIT submodule)
-│   ├── ostravaj.sh               # Shell wrapper for OstravaJ binary
-│   ├── setup.py
-│   ├── requirements.txt
-│   ├── README.md
-│   ├── sync_upstream.sh
-│   ├── jmixer/                   # J-mixer python package
-│   └── examples/NiO/             # Example input files
-│
-├── tests/                        # pytest suite (+ legacy --unit scripts)
-│   ├── test_relax.py
-│   ├── test_static.py
-│   ├── test_nscf.py
-│   ├── test_qha.py
-│   ├── test_oj.py
-│   ├── test_dfpt_qha_*.py        # recipe, pool, flow, collector, stability, analysis
-│   ├── test_input_audit.py
-│   ├── test_local_resume.py
-│   ├── test_spin_screen.py
-│   ├── test_vasp_handlers.py
-│   └── fixtures/                 # vendored real DFPT job directory (520 KB)
-│
-├── data/                         # VASP calculation output data
-│   ├── poscars/                  # Input POSCAR files for structures
-│   ├── endmembers/               # CALPHAD endmember calculations
-│   ├── CoNiHO/                   # (Co,Ni)(OH)2 NSCF data
-│   ├── CoNiHOS-Co/               # S-doped variants
-│   ├── CoNiHOS-Co-H/
-│   ├── CoNiHOS-Ni/
-│   ├── CoNiHOS-Ni-H/
-│   └── modeling-sqsgen/          # SQS generation data
-│
-├── CMCH_at_CoNi-LDH-S/          # Research project: CMCH catalyst on CoNi-LDH-S
-│   ├── CMCH_at_CoNi-LDH-S.md     # Project documentation
-│   ├── build_bilayer_ldh.py      # Structure building scripts
-│   ├── build_heterostructure.py
-│   ├── build_oh_adsorption.py
-│   ├── bader_charge_analysis.py
-│   ├── comp_hetero.py
-│   ├── comp_s_doping.py
-│   ├── convert_to_orthorhombic.py
-│   ├── conv_test.py
-│   ├── gap_scan.py
-│   ├── gen_conioh_sqs.py
-│   ├── nscf_bulk.py / nscf_hetero.py / nscf_slab.py
-│   ├── oh_gas_ref.py / oh_obsorption.py
-│   ├── patch_dipole.py
-│   └── data/                     # VASP calculation output per system
-│
-├── docs/                         # Chinese-language documentation
-│   ├── 项目架构说明.md            # Project architecture overview
-│   ├── 自定义atomate2工作流.md    # Custom atomate2 workflow guide
-│   ├── OJ模块使用指南.md           # OJ module user guide
-│   ├── OstravaJ论文解读.md        # OstravaJ paper analysis
-│   ├── OstravaJ论文原文PDF/       # Original paper
-│   ├── htvasp_extension_plan.md  # Extension plan
-│   ├── CALPHAD端基数据库.md       # CALPHAD endmember database
-│   ├── magmom-guide.md            # MAGMOM guide
-│   ├── sqsgenerator参数配置指南.md # sqsgenerator config guide
-│   └── AI观点方法评估.md           # AI methods evaluation
-│
-├── backup-dos/                   # Old DOS workflow scripts
-├── backup-old/                   # Old QHA/relax scripts
-├── backup-test/                  # Test job scripts (job_cpu.sh, job_gpu.sh, vasprun/)
-│
-├── output/                       # Analysis JSON output data
-├── logs/                         # Slurm job log output
-├── tries/                        # Try-out/experimental scripts
-├── .claude/                      # Claude Code configuration + skills
-│   └── skills/
-│       ├── htvasp/               # HT-VASP specific skill
-│       └── vasp-skills/          # VASP general skill
-│
-└── Top-level scripts:
-    ├── main_oj.py                # OJ workflow run script (main entry point for magnetic exchange)
-    ├── main_qha.py               # QHA workflow run script (main entry point for thermodynamics)
-    ├── main_dfpt_qha.py          # DFPT-QHA portal (--batch, --slurm, --resume)
-    ├── main_spin_screen.py       # Cr spin screening (nm/fm/afm, --reanalyse)
-    ├── conioh_nscf.py            # CoNiHO NSCF workflow run script
-    ├── nscf_plot.py              # DOS + band structure plotting
-    ├── temp_v_e_fit.py           # EOS fitting (Birch-Murnaghan 3rd order)
-    ├── temp_gibbs_fit.py         # SGTE Gibbs free energy polynomial fitting
-    ├── tmp_gen_psk.py            # SQS structure generation (pymatgen mcsqs wrapper)
-    └── check_store.py            # Interactive job store debug/query tool
-```
-
-## Build & Run
-
-### Installation
-
-The project uses setuptools with a `pyproject.toml` config:
+## 环境与测试
 
 ```bash
-# Install the package in development mode
-pip install -e .
-
-# Install with dev dependencies
-pip install -e ".[dev]"
+cd /nfs_hdd/2025/gaominliang/ht-vasp
+.conda/bin/python -m pytest tests/ -q      # 真正的跑法；2026-11-09: 503 passed, 6 skipped, 1 pre-existing fail
 ```
 
-The Python version requirement is >= 3.10.
+- 前缀环境 `.conda/`（Python 3.12，已 editable install）；**不要** `conda activate htvasp`（裸名已失效）。
+- `tests/test_<workflow>.py --unit` 是老脚本的自研 runner，**仍能跑但已不是主入口**
+  （如 `python tests/test_oj.py --unit` → 8/8）。新测试一律写成 pytest 函数。
+- 已知既有失败：`tests/test_nscf.py::test_flow_makers`（`flow_makers` 解包得到 2 个而非 4 个 maker）。
+  改 NSCF 之前先确认是不是要一起修。
+- `tests/fixtures/` 内嵌一份真实 DFPT 作业目录，所以 collector/ordering/stability 测试不需要 scratch。
+- 需要 `MP_API_KEY`（`.env`）；VASP 通过 `module load vasp-cpu` 或 `SlurmConfig` 里的 `vasp_cmd` 取得。
 
-### Running Tests (no VASP needed)
+## 入口脚本
 
-The suite is pytest; run it from the project root with the project environment:
+| 脚本 | 用途 / 主要 flag |
+|---|---|
+| `main_oj.py` | OstravaJ：`--oj NAME`、`--relax NAME`、`--batch`、`--slurm`、`--dry-run`、`--rerun` |
+| `main_qha.py` | 有限位移 QHA / static：`-n NAME`、`-j static\|qha`、`-c`、`-s`、`--rerun` |
+| `main_dfpt_qha.py` | DFPT-QHA 门户：`-n`、`--batch FILE`、`-s`、`--dry-run`、`--rerun`、`-c`、`--run-id` |
+| `main_spin_screen.py` | Cr 自旋筛选（nm/fm/afm）：`--batch`、`--slurm`、`--constrained-afm`、`--reanalyse` |
+| `main_sqs.py` | SQS-mixing：`--generate/--endpoints/--points/--collect/--status/--validate` + `-n/-b/-s/-r/--run-id/--dry-run` |
+| `main_w90.py` | **新 84 端基池**的 W90→TB2J 门户（见下节） |
+| `main_w90_old.py` | Co-Fe-Mn-Ni 旧池管线（`main_w90-v2` recipe 指纹与 44 个归档 run 的 resume，**不要动**） |
+| `conioh_nscf.py` | (Co,Ni)(OH)2 及 S 掺杂的 NSCF（`--tick`、`--slurm`、`--batch`、`--force`） |
+| `nscf_plot.py` / `check_store.py` / `tmp_gen_psk.py` | DOS+能带绘图 / store 调试 / mcsqs 结构生成 |
+| `ostravaj/ostravaj.sh` | OstravaJ 外部二进制包装（`htvasp/oj/` 调用它） |
 
-```bash
-.conda/bin/python -m pytest tests/ -q
+> 已删除的旧脚本：`temp_v_e_fit.py`、`temp_gibbs_fit.py`（EOS/G(T) 拟合现由
+> `htvasp/dfpt_qha/qha.py` 的 `birch_murnaghan_3rd()` 与 `main_dfpt_qha.py` 承担；
+> 老文档里若引用这两个脚本，属于过时信息）。
+
+**工作线总览见根目录 [`WORK_LINES.md`](/nfs_hdd/2025/gaominliang/WORK_LINES.md)；汇报时写明本次属于哪条线的哪个分支。**
+
+专题文档按需查：`docs/DFPT-QHA模块使用指南.md`、`docs/TB2J新池执行状态-20261102.md`、
+`docs/OJ模块使用指南.md`、`docs/magmom-guide.md`、`docs/SQS-工作线总览-20261107.md`、
+`docs/上游数据对接说明-em-tdb-v2-20261023.md`。目录清单以 `ls docs/` 为准。
+
+所有 `run_flow()` 默认 `resume=True`；`--rerun`/`--force` 才丢弃 resume。先 `--dry-run` 看计划再提交。
+
+## 目录与数据约定
+
+```text
+htvasp/
+  workflows/    Worker 实现（base/relax/static/nscf/qha/dfpt_qha/oj/tb2j/sqs_mixing）
+  dfpt_qha/     DFPT-QHA 子包（input_set/jobs/flow_jobs/maker/phonons/stability/input_audit/qha/task_doc）
+  oj/           OstravaJ 子包（input_set/jobs/maker/task_doc/scan_supercell/supercell_suggest）
+  tb2j/         TB2J 子包（recipe/gates/magmom_source/context/magnetic_contract/input_set/jobs/maker）
+  slurm/        SlurmConfig + SlurmJobManager（sbatch --wrap）
+  utils/        local.py（自定义 resume runner）、outcar_structure.py、vasp_handlers.py
+  model/        endmember.py、magmom.py（MAGMOM 单一来源）、dfpt_qha_pool/recipe.py、sqs*.py
+
+data/endmembers/<name>/<flow>/store.json      旧 8 元素池（Co-Fe-Mn-Ni …）的产物
+data/endpoints/<name>/{dfpt-qhaflow,tb2jflow,magnetic-state.json,tb2j-recipe.json}   新 84 端基池
+data/remote/B5070/...                          B5070 产物的镜像（部分端基本地只有镜像）
+config/dfpt_qha_batches/MANIFEST.md            端基状态表（由 scripts/gather_status.py 生成）
+scripts/w90/  scripts/legacy_qha_pool/  scripts/gate2/   离线分析与重放工具
+docs/         专题文档（TB2J新池执行状态、DFPT-QHA模块使用指南、SQS-*、端点一致性审计 …）
 ```
 
-The legacy `tests/test_<workflow>.py` scripts still accept `--unit/--local/--slurm`,
-but pytest is the real runner.  `tests/fixtures/` vendors one real DFPT job
-directory so the collector, ordering and stability tests run without scratch
-space.
+- store 是 `JobStore(JSONStore)`；计算在 `/nfs_ssd/tmp/<name>-<uuid[:8]>`，完成后搬到 `store_dir`。
+- 结构命名 `{BCC|FCC|HCP|SER}-{Elem1}[-{Elem2}]`；结果 JSON `<name>-<workflow>.json`。
+- **`data/` 在 `.gitignore` 里**（第 230 行 `data/`）。`data/endpoints/*/tb2j-recipe.json`、
+  `magnetic-state.json` 等是**不受版本控制的数据**，改动不会出现在 git diff 里，删了也没法从 git 恢复。
 
-### Running Workflows Locally (requires VASP)
+## TB2J / W90 门户（`main_w90.py` + `htvasp/tb2j/`）
 
-```bash
-# A single structure locally
-python tests/test_relax.py --local
-python main_oj.py --oj SER-Fe
-python main_oj.py --relax SER-Fe
-python main_qha.py -n SER-Al -j static
-python main_qha.py -n SER-Al -j qha
-python conioh_nscf.py --tick CoNiHO
-```
+分层是最近的刻意重构，改之前先认清边界：
 
-### Submitting to Slurm
+| 层 | 文件 | 规则 |
+|---|---|---|
+| 配方机制 | `htvasp/tb2j/recipe.py` | `WindowRecipe` + 三个 policy（`archived` / `outer` / `d_manifold`）。**不含任何端基名**；新证据应扩展参数，不要加 if 分支 |
+| 质量门 | `htvasp/tb2j/gates.py` | Gate1 disentangle 收敛、Gate2 每原子 `ORBITALS_PER_ATOM=9` 个 Wannier、Gate3 矩与 VASP 比对、Gate4 `symmetry_gate`（对称等价位点矩必须相等） |
+| MAGMOM 来源 | `htvasp/tb2j/magmom_source.py` | `resolve_initial_moments()` 与 `assert_single_magmom_source()`；元素字典与按位列表**互斥** |
+| 端基声明 | `data/endpoints/<name>/tb2j-recipe.json` | 数据，不写进代码；`main_w90.py` 只读 |
+| 离线审计 | `scripts/w90/tb2j_basis_audit.py` | 不跑 VASP 即可回答：基组是否过门、对称性是否被破坏、Wannier 归属权重 |
 
-```bash
-# Submit a single job to Slurm via sbatch --wrap
-python tests/test_relax.py --slurm
-python main_oj.py --slurm
-python main_qha.py -s -j static
-python conioh_nscf.py --slurm
+必须遵守：
 
-# Batch all structures locally
-python main_oj.py --batch
-python conioh_nscf.py --batch
-```
+1. **不要在 `main_w90.py` 里硬编码端基名**。`TB2J_ENDPOINTS` 由 `load_recipes()` 从 json 汇总得到；
+   加端基 = 加一个 json，不是改代码。`RECIPE_SCHEMA="htvasp-tb2j-recipe/v1"` 不匹配会直接抛错。
+2. **MAGMOM 两条路径互斥**：`GLOBAL_INCAR["MAGMOM"]` 用元素字典，`moments=` 用按位列表；
+   同时出现时 pymatgen 会优先字典、**静默**丢掉按位列表（AFM 会变成 FM 起点）。`assert_single_magmom_source()` 是为此设的守卫。
+3. **归档 W90 的 `initial_moments` 按源 OUTCAR 的 POTCAR 物种顺序写**，而 `relaxed_structure()` 的顺序可能来自另一次运行。
+   `per_site_moments()` 会读源顺序并比对，不匹配就抛错——**不要改成"猜一个置换"**，那正是它要防的错（会把 3.0 μB 放到非磁性元素上）。
+4. **W90 SCF 必须 NCORE=1 / KPAR=1**，`NPAR = NTASKS`，且 `--ntasks` 必须与 `SlurmConfig.ntasks` 一致；
+   不一致会让 VASP 静默改 NBANDS 并与 `wannier90.win` 的 `num_bands` 脱节。
+5. 判定"能不能用"用 gate，不要用"跑完了"。历史上 `FCC-Cr-Zr-4` 收敛但 Zr 矩**符号错**，
+   `FCC-Cr-Hf-4` 收敛却把 28 个 Wannier 给了 Hf、8 个给 Cr。
+6. 新池门户默认 `--nodelist=429e`、`--ntasks 32`；旧池 `main_w90_old.py` 的 resume 行为不要动。
 
-### Environment Setup
+## Worker 框架约束
 
-The project relies on:
-- A conda environment (typically `htvasp` or `.conda/` within the project)
-- Environment variable `MP_API_KEY` (for Materials Project API access, stored in `.env`)
-- VASP executables: `vasp_std` and `vasp_gam` (typically loaded via `module load vasp-cpu`)
-- OstravaJ binary: accessed through `ostravaj/ostravaj.sh`
-- Fast scratch directory: `/nfs_ssd/tmp` (configurable per script)
+- 新 workflow：继承 `htvasp/workflows/base.py` 的 `Worker`，实现 `_make_flow()`，覆写 `get_result()`
+  （正确的输出 job name 正则），并在 `workflows/__init__.py` 导出。
+- INCAR 分层：`Worker.__init__` 默认 → 调用方 `global_incar` → 每步覆盖（`relax_incar`/`static_incar`/…）
+  → `user_incar_settings`。改默认值请想清楚落在哪一层。
+- `MAGMOM` 写成元素字典（`{"Cr": 3.0}`），由 atomate2 展开到每个位点；按位列表只在需要 inequivalent 起点时用。
+- 结构/输入/输出一律用 pymatgen + atomate2 set generator（`RelaxSetGenerator` 等）与 task doc，
+  不要手写 POSCAR/INCAR 解析；custodian `VaspErrorHandler` 已在 `Worker` 内接好。
+- `htvasp/utils/local.py` 的 `run_locally_custom()` 靠恢复旧 UUID 让 OutputReference 跨运行生效；改它要同时看 `tests/test_local_resume.py`。
 
-## Configuration
+### `scripts/` 下的一次性诊断脚本也受同一条约束
 
-### Worker INCAR Configuration
+生产代码早就走 pymatgen/atomate2，但 `scripts/` 下的探针脚本大量手写 VASP 输入。
+**`scripts/p05_hf_ti_magnetic_branch.py` 是一个反面教材**：它手写 POSCAR 字符串、
+手写 INCAR 文本、手写 KPOINTS、用 `cat` 拼 POTCAR，结果连错三次
+（`Gamma` vs `Monkhorst` → 145 meV/cell；`POT_GGA_PAW_PBE_54` 的 `Ti_sv 26Sep2005`
+而非 pre-54 的 `07Sep2000`；`NBANDS` 32 而非归档的 20），
+而**三次的错误结果看起来都完全合理**（收敛、磁矩对得上到 3 位小数）。
 
-Workers use a layered INCAR override system:
-1. **`global_incar`**: Base defaults set in `Worker.__init__()` (ENCUT=400, ISPIN=2, ISMEAR=1, SIGMA=0.2, etc.)
-2. **Per-step INCAR overrides**: e.g., `relax_incar`, `static_incar`, `nscf_dos_incar`, `nscf_band_incar`
-3. **`user_incar_settings`**: Passed directly to `VaspInputGenerator` via `user_incar_settings`
+用 pymatgen 重写时，正确的映射是：
 
-Key VASP settings for transition metals / magnetic systems:
-- `MAGMOM`: Dict per-element (e.g., `{"Co": 5.0, "Ni": 2.0}`)
-- `LDAU` / `LDAUU` / `LDAUJ`: DFT+U parameters — enabled via `LDAU: True, LDAUTYPE: 2`
-- `AMIX` / `BMIX` / `AMIX_MAG` / `BMIX_MAG`: Mixing parameters tuned for magnetic convergence
-- `IVDW`: van der Waals correction (e.g., 12 = DFT-D3)
-- `KPAR` / `NCORE`: Parallelization settings (tune per cluster)
+| 手写 | 改为 |
+|---|---|
+| 拼 POSCAR 三行晶格 | `Structure(Lattice.cubic(a), ["Hf","Ti"], [[0,0,0],[.5,.5,.5]])` 然后 `Poscar(...).write_file` |
+| 逐行写 INCAR | **`Incar.from_file(归档 INCAR)` 起底**，再用 `user_incar_settings` 覆盖 |
+| 手写 KPOINTS scheme 行 | `Kpoints.monkhorst_automatic([16,16,16], [0.5,0.5,0.5])` |
+| `cat Hf_pv/POTCAR Ti_sv/POTCAR > POTCAR` | `VaspInputSet` 由 `PMG_VASP_PSP_DIR` 解析（但要确认它选到哪个版本）|
+| 正则读 `energy(sigma->0)` | **只用 `Outcar(path).final_energy`**（IBRION=8 时 `Vasprun.final_energy` 差最多 36.8 meV/cell）|
 
-### Slurm Configuration
+**与归档可比时的正确做法**：仍然用 pymatgen 构造，但把与默认值不同的项
+（KPOINTS scheme、POTCAR 版本、NBANDS）**显式传参覆盖**，并在注释里写"为什么偏离默认"。
+不要退回手写。
 
-`SlurmConfig` dataclass in `htvasp/slurm/manager.py`:
-- Presets for CPU (`partCPU`) and GPU (`partGPU`) partitions
-- Key fields: `ntasks`, `memory`, `partition`, `time_limit`, `cpus_per_task`, `gpus_per_task`
-- Environment: `conda_prefix`, `conda_env`, `module_name`
-- VASP commands: `vasp_cmd`, `vasp_gam_cmd` (can be custom shell pipelines)
+**自检**：脚本里有没有对 `"POSCAR"` / `"INCAR"` / `"KPOINTS"` / `"POTCAR"` 的字符串写操作？
+有就改，或者在那一行上方注明属于 `AGENTS.md` §「允许例外的三种情况」里的哪一种。
 
-### Job Store
+### ⚠ 四个实测陷阱（2026-11-11，详见 `AGENTS.md` §四条实测反例）
 
-Results are stored in `JSONStore` files (named `store.json`) inside store directories. The `Worker` uses:
-- **flow_dir**: Fast storage (e.g., `/nfs_ssd/tmp`) for active computation
-- **store_dir**: Persistent storage (e.g., `data/<name>/`) for finished results
-- On completion, results are copied from flow_dir to store_dir and flow_dir is cleaned up
+**1. Set 类的默认值会改物理。** 实测 `StaticSetGenerator` 对 Hf-Ti 2 原子胞给出
+`GGA = Ps`（PBEsol）、`ISMEAR = -5`、`MAGMOM = [0.6, 0.6]`、`LAECHG = True`、
+`Gamma 7×7×7`。所以**标签必须从归档 `Incar.from_file()` 起底**，Set 类只当载体。
+详见 `AGENTS.md` §「Set 类只是载体」。
 
-## Key Files
+**2. `NBANDS` 会被 MPI 并行度静默改写。** 写了 `NBANDS = 20`、没有写 `NCORE`、
+且 `--ntasks=32` 时，VASP 打印 `I found NBANDS = 20. Now, NBANDS = 32.` 并真的用 32。
+归档那次能保持 20 是因为它带 `NCORE = 8`（NPAR=4，20 是 4 的倍数）。
+**且这个差异在能量上不可见**（多出来的 12 条带是空的），所以对账看不出来。
+判据只能读 `Vasprun.eigenvalues` 的第二个维度，或 OUTCAR 的 `Now, NBANDS` 行。
 
-### Core Framework
+**3. `Vasprun.final_energy` 对 IBRION=8 不等于 `energy(sigma->0)`。**
+实测 305/305 个 DFPT 胞全都不同，最大 **36.8 meV/cell**，且偏差随体积变化会扭曲 EOS。
+`Outcar.final_energy` 才对；只有 vasprun 时取 `ionic_steps[-1]["e_0_energy"]`。
 
-| File | Purpose |
-|------|---------|
-| `htvasp/workflows/base.py` | `Worker` base class — assembles flows, runs via `run_locally_custom`, manages store lifecycle |
-| `htvasp/utils/local.py` | `run_locally_custom()` — custom jobflow local runner with UUID restoration and resume support |
-| `htvasp/slurm/manager.py` | `SlurmConfig` dataclass + `SlurmJobManager` for `sbatch --wrap` submission |
-| `pyproject.toml` | Package metadata and pinned dependencies |
+**4. `MAGMOM` 的 `0.0` 会被 pymatgen 当 falsy 丢弃。**
+`{"Hf":0.0,"Ti":3.0}` + site `[1,1]` → `[1.0,3.0]`，**请求的非磁起点静默丢失**。
+这正是要测"磁态是否存在"时最需要的那条分支。必须经 `assert_single_magmom_source()`。
 
-### Workflow Implementations
+## 纪律
 
-| File | Worker | Flow |
-|------|--------|------|
-| `htvasp/workflows/relax.py` | `RelaxWorker` | R7 relax -> R3 relax (DoubleRelaxMaker) |
-| `htvasp/workflows/static.py` | `StaticWorker` | relax -> static |
-| `htvasp/workflows/nscf.py` | `NscfWorker` | Static -> NSCF-DOS (uniform) || NSCF-Band (line) |
-| `htvasp/workflows/qha.py` | `QhaWorker` | Relax -> EOS -> Phonon -> QHA |
-| `htvasp/workflows/dfpt_qha.py` | `DfptQhaWorker` | EOS -> per-volume DFPT -> classification -> thermal -> QHA |
-| `htvasp/workflows/oj.py` | `OJWorker` | Generate -> N flip jobs (parallel) -> Solve |
-
-### OstravaJ Sub-package
-
-| File | Purpose |
-|------|---------|
-| `htvasp/oj/maker.py` | `OJMaker` — atomate2-style Maker assembling the three-step OJ flow |
-| `htvasp/oj/jobs.py` | `@job`-decorated functions: `oj_generate`, `create_flip_jobs`, `oj_solve` |
-| `htvasp/oj/input_set.py` | `OJInputSetGenerator` — extends `VaspInputGenerator` with OJ.conf generation |
-| `htvasp/oj/task_doc.py` | `OJResult` — Pydantic output model with J pairs, Tc, diagnostics |
-| `htvasp/oj/scan_supercell.py` | CLI tool to scan supercell parameter space (a, dc) |
-| `htvasp/oj/supercell_suggest.py` | Heuristic for suggesting supercell size from structure + dist_cutoff |
-
-### Model / Structure
-
-| File | Purpose |
-|------|---------|
-| `htvasp/model/endmember.py` | `Endmember` class — fetches structures from Materials Project API and generates alloy supercells (BCC/FCC/HCP/SER templates) |
-
-### Run Scripts
-
-| File | Purpose |
-|------|---------|
-| `main_oj.py` | Entry point for OJ workflows — supports `--oj`, `--relax`, `--batch`, `--slurm`, `--dry-run` |
-| `main_qha.py` | Entry point for QHA/static workflows — supports `-n/-j`, `--slurm`, `--check` |
-| `main_dfpt_qha.py` | DFPT-QHA portal — `-n`, `--batch FILE`, `--slurm`, `--resume`, `--dry-run`, `--check` |
-| `main_spin_screen.py` | Cr spin screening — `--batch`, `--slurm`, `--constrained-afm`, `--reanalyse` |
-| `conioh_nscf.py` | NSCF runs for (Co,Ni)(OH)2 and S-doped variants with DFT+U |
-| `nscf_plot.py` | DOS + band structure plotting using pymatgen (`DosPlotter`, `BSPlotter`, `BSDOSPlotter`) |
-| `temp_v_e_fit.py` | Birch-Murnaghan 3rd-order EOS fitting (single/batch modes) |
-| `temp_gibbs_fit.py` | SGTE polynomial Gibbs free energy fitting (single/batch modes) |
-| `tmp_gen_psk.py` | SQS structure generation via pymatgen's mcsqs wrapper |
-| `check_store.py` | Interactive store query tool for debugging job outputs |
-
-### Research Project: CMCH_at_CoNi-LDH-S
-
-| File | Purpose |
-|------|---------|
-| `CMCH_at_CoNi-LDH-S/CMCH_at_CoNi-LDH-S.md` | Project documentation (composition, methods, results) |
-| `CMCH_at_CoNi-LDH-S/build_bilayer_ldh.py` | Build LDH bilayer structures |
-| `CMCH_at_CoNi-LDH-S/build_heterostructure.py` | Build heterostructures |
-| `CMCH_at_CoNi-LDH-S/bader_charge_analysis.py` | Bader charge analysis |
-| `CMCH_at_CoNi-LDH-S/gap_scan.py` | Band gap scanning workflow |
-| `CMCH_at_CoNi-LDH-S/gen_conioh_sqs.py` | SQS generation for CoNiHO |
-
-## Dependencies
-
-### Core Dependencies (pinned versions in pyproject.toml)
-
-| Package | Version | Purpose |
-|---------|---------|---------|
-| `atomate2[phonons]` | 0.1.4 | VASP workflow framework — makers, set generators, phonon workflow |
-| `pymatgen` | 2026.5.4 | Materials structure manipulation (Structure, Lattice, DOS, BandStructure) |
-| `pymatgen-core` | 2026.5.17 | Core pymatgen types |
-| `emmet-core` | 0.86.4 | Materials data models (task docs) |
-| `jobflow` | (atomate2 dep) | Workflow DAG engine (Flow, Job, Maker, JobStore) |
-| `maggma` | (atomate2 dep) | Storage backends (JSONStore, MemoryStore) |
-| `monty` | 2026.5.18 | Python utilities (serialization, MontyDecoder) |
-| `pydantic` | 2.13.4 | Data validation (OJResult model) |
-| `phonopy` | 2.48.0 | Phonon calculations (via atomate2 PhononMaker) |
-| `seekpath` | 2.2.1 | k-point path for band structure |
-| `mp-api` | 0.46.1 | Materials Project API (MPRester) |
-| `lxml` | 6.1.1 | XML/vasprun.xml parsing |
-| `more-itertools` | 11.1.0 | Iteration utilities |
-
-### Optional/Dev Dependencies
-
-| Package | Purpose |
-|---------|---------|
-| `pytest >= 6.0` | Test runner (not used directly — tests use argparse-based scripts) |
-| `black` | Code formatter |
-| `python-dotenv` | .env file loading (for MP_API_KEY) |
-| `custodian` | VASP error handling (VaspErrorHandler) |
-| `matplotlib` | Plotting (nscf_plot.py, temp scripts) |
-| `scipy` | Curve fitting (EOS, Gibbs fitting) |
-| `pandas` | Data handling (gibbs fitting) |
-| `tqdm` | Progress bars (gibbs fitting) |
-| `OstravaJ` | External magnetic exchange binary (via ostravaj.sh) |
-
-### External Tools (not Python packages)
-
-| Tool | Purpose |
-|------|---------|
-| **VASP** (`vasp_std`, `vasp_gam`) | DFT engine — must be available via module or PATH |
-| **OstravaJ** (binary) | Magnetic exchange calculation — accessed via `ostravaj/ostravaj.sh` |
-| **mcsqs** (ATAT) | Special Quasirandom Structure generation (optional, via pymatgen wrapper) |
-| **Slurm** (`sbatch`, `squeue`, `scancel`, `scontrol`) | Job scheduling on HPC clusters |
-| **Materials Project API** | Structure database — requires `MP_API_KEY` in `.env` |
-
-## Conventions
-
-### Code Style and Patterns
-
-- **Worker Pattern**: All workflows inherit from `Worker` (htvasp/workflows/base.py). Each worker defines `_make_flow()` and overrides `get_result()` with the correct output job name regex.
-- **Run Script Pattern**: Top-level scripts follow: define `VASP_ARGS`, `GLOBAL_INCAR`, structure names, `run_tick(name, force)` that creates Worker -> calls `run_flow()` -> `get_result()` -> `write_result()`. CLI via argparse with `--tick`, `--batch`, `--slurm`, `--force`/`--rerun` flags.
-- **Layer Architecture**: INCAR settings are layered: global defaults in `Worker.__init__` -> `global_incar` passed by caller -> per-step INCAR overrides -> `user_incar_settings`.
-- **Resume Mechanism**: The custom `run_locally_custom()` in `htvasp/utils/local.py` restores old UUIDs from the store to make OutputReference links work across runs. Each workflow defaults to `resume=True`.
-- **Store Management**: flow results are written to `/nfs_ssd/tmp/<name>-<uuid[:8]>` during computation, then moved to persistent `store_dir` on completion. The store is a `JobStore` backed by `JSONStore`.
-
-### Naming Conventions
-
-- **Workers**: `<Feature>Worker` — PascalCase, e.g., `RelaxWorker`, `NscfWorker`, `QhaWorker`, `OJWorker`
-- **Flow Makers**: Standard atomate2 naming — `RelaxMaker`, `StaticMaker`, `NonSCFMaker`, `PhononMaker`
-- **Workflow files**: Short, descriptive: `relax.py`, `static.py`, `nscf.py`, `qha.py`, `oj.py`
-- **Run scripts**: `main_<workflow>.py` or `<project>_<workflow>.py`, e.g., `main_oj.py`, `conioh_nscf.py`
-- **Structure names**: `{BCC|FCC|HCP|SER}-{Elem1}[-{Elem2}]`, e.g., `SER-Fe`, `BCC-Al-Nb`
-- **Store directories**: `data/<name>/<!flow!>/store.json` where `<!flow!>` is `ojflow`, `qhaflow`, `staticflow`, etc.
-- **Store JSON output files**: `<name>-<workflow>.json`, e.g., `SER-Fe-oj.json`, `SER-Al-qha.json`
-- **OJ directory naming**: `{prefix}-{job_name}` or `{prefix}-{job_name}-{counter}`, e.g., `1-init_relax`, `2-eos_relax`
-- **INCAR variable naming**: `GLOBAL_INCAR`, `RELAX_INCAR`, `STATIC_INCAR`, `NSCF_INCAR` — all uppercase dicts
-- **Test scripts**: `test_<workflow>.py` with `--unit`, `--local`, `--slurm` flags
-
-### Preferred APIs
-
-- **Structure handling**: Use `pymatgen.core.Structure` methods (`.from_file()`, `.to()`, `.replace_species()`, etc.) rather than manual POSCAR parsing.
-- **VASP input generation**: Use atomate2 set generators (`RelaxSetGenerator`, `StaticSetGenerator`, `NonSCFSetGenerator`) rather than manually constructing INCAR/KPOINTS/POTCAR.
-- **VASP output reading**: Use atomate2/pymatgen task docs. Job outputs from `store.get_output()` are structured dicts with fields like `output["energy"]`, `output["structure"]`, etc.
-- **Workflow building**: Compose atomate2 makers (`RelaxMaker`, `StaticMaker`, `DoubleRelaxMaker`, `NonSCFMaker`, `PhononMaker`) rather than writing custom VASP job functions.
-- **Custodian error handling**: Use `VaspErrorHandler` in `run_vasp_kwargs["handlers"]` — already configured in `Worker`.
-- **Job store queries**: Use `store.query_one()` / `store.query()` with criteria dicts and `get_output()` for structured results.
-- **MAGMOM values**: Store as per-element dict (e.g., `MAGMOM: {"Co": 5.0, "Ni": 2.0}`) in INCAR dicts. atomate2 resolves these to per-site arrays.
-
-## Common Tasks
-
-### Adding a New Structure for OJ Calculation
-
-1. Add the POSCAR file to `data/poscars/` (or generate via `Endmember.get_poscar()`)
-2. Add structure name to `STRUCTURE_NAMES` list in `main_oj.py`
-3. Define `MAGNETIC_SPECIES` and `BASE_SPIN_MAP` entries if new elements
-4. Run: `python main_oj.py --relax <name>` then `python main_oj.py --oj <name>`
-
-### Adding a New Structure for QHA Calculation
-
-1. Add POSCAR to `data/poscars/`
-2. Add to `STRUCTURE_NAMES` list in `main_qha.py`
-3. Run: `python main_qha.py -n <name> -j static` then `python main_qha.py -n <name> -j qha`
-
-### Running NSCF for a Material System
-
-1. Add POSCAR path to `structs` dict in `conioh_nscf.py`
-2. Run: `python conioh_nscf.py --tick <name>`
-
-### Creating a New Worker
-
-1. Create `htvasp/workflows/<name>.py`
-2. Inherit from `Worker` (htvasp/workflows/base.py)
-3. Implement `__init__()` — assemble atomate2 makers, store in `self.flow_maker` or `self.flow_makers`
-4. Implement `_make_flow()` — compose makers into a `jobflow.Flow`
-5. Override `get_result()` with the correct output job name regex
-6. Export in `htvasp/workflows/__init__.py`
-
-### Submitting Batch Jobs to Slurm
-
-```bash
-python main_oj.py --slurm             # Submit all OJ structures
-python main_qha.py -s -j static       # Submit all static calculations
-python main_qha.py -s -j qha          # Submit all QHA calculations
-python conioh_nscf.py --slurm         # Submit all NSCF structures
-```
-
-### Debugging Store / Job Outputs
-
-```bash
-python check_store.py     # Interactive tool to query a store by UUID
-```
-
-### Checking Calculation Results
-
-```bash
-python main_qha.py -c -j static       # Check all static job energies and magnetizations
-python nscf_plot.py                   # Plot DOS and band structure (edit paths inside)
-```
-
-### Fitting EOS or Gibbs Free Energy
-
-```bash
-python temp_v_e_fit.py --single <path> --phase BCC --elements Al Nb --atom-num 2
-python temp_v_e_fit.py --batch <root_dir>
-python temp_gibbs_fit.py --single <path> --phase BCC --elements Al Nb --atom-num 2
-python temp_gibbs_fit.py --batch <root_dir>
-```
-
-### Resuming an Interrupted Calculation
-
-All `run_flow()` calls default to `resume=True`. To force a fresh re-run:
-```bash
-python main_oj.py --oj SER-Fe --rerun
-python main_qha.py -n SER-Al -j qha --rerun
-python conioh_nscf.py --tick CoNiHO --force
-```
-
-### Testing OJ Configuration (without VASP)
-
-```bash
-python main_oj.py --dry-run SER-Fe   # Test config generation only
-python main_oj.py --dry-batch         # Test all structures
-```
+1. 提交前确认集群/节点/分区/CPU/内存、输入输出与日志绝对路径、是否覆盖已有结果（见根目录 `clusters.md`）。
+2. `data/endmembers/`、`data/endpoints/`、`data/remote/` 里的归档产物是**证据**：不覆盖、不移动、不整目录清理；
+   需要修就新开 `--run-id`。
+3. 物理量必须带单位与来源：能量用 `energy(sigma->0)`；QHA 消费的是展宽外推值，不是 `energy without entropy`。
+4. 磁性与非磁性结论要有门控证据（`spin-screen.json`、`magnetic-state.json`、gate 结果），不要用单次能量差下结论。
+5. `main_qha.py --targets` / `--batch` 这类批量入口会一次提交很多作业，先 `--dry-run`。
