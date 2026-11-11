@@ -1,10 +1,10 @@
 # SQS-mixing 固化到 HT-VASP：进度与设计记录
 
-> 状态：基础模型层、结构级 `Relax -> Static` 计算层、生成/编排层、CLI 和 `v1` 数据契约已落地；真实 endpoint 验证部分成功，points/collect 尚未完成
+> 状态：基础模型层、结构级 `Relax -> Static` 计算层、生成/编排层、CLI 和 `v1` 数据契约已落地；**ISIF 协议已冻结（主方案 ISIF=8 + ISIF=3 敏感性对照，见 §11.4）**；受控重算 14/14 完成；下一步是 3 层验证矩阵，非直接放量
 >
 > 生产者：`ht-vasp`；后续唯一消费者：`em-tdb`
 >
-> 最后核对：2026-08-24
+> 最后核对：2026-11-02（简并文档地图，见 §11）
 
 本文记录 SQS-mixing 为什么出现、它和 `sof-ace`/`em-tdb` 的关系、在
 `ht-vasp` 中经历过的原型实现、已经完成的计算验证，以及下一版 OJ 风格工作流
@@ -726,6 +726,35 @@ exactly five 个 SQS composition points，而 `ht-vasp` 正式 recipe 是
 - 当前新分支：`ht-vasp` `feat-sqs-mix`，HEAD `0108ef7`；
 - 历史原型分支：`feat-sqs-mixing`，SQS 实现提交 `cf93be6`；
 - 原始 SQS 契约（历史）：提交 `7f83d8d` 的 `docs/SQS混合焓数据契约-v1.md`；
-- SQS 参数说明：[`docs/sqsgenerator 参数配置指南.md`](</nfs_hdd/2025/gaominliang/ht-vasp/docs/sqsgenerator%20参数配置指南.md>)；
+- SQS 参数说明：[`docs/sqsgenerator 参数配置指南.md`](<sqsgenerator 参数配置指南.md>)；
 - CALPHAD/L 参数历史实现：[`sof-ace/scripts/fit_l_parameters_sqs.py`](/nfs_hdd/2025/gaominliang/sof-ace/scripts/fit_l_parameters_sqs.py)；
 - 后续消费方：[`em-tdb/CLAUDE.md`](/nfs_hdd/2025/gaominliang/em-tdb/CLAUDE.md)。
+
+## 11. SQS-mix 文档地图（2026-11-02 简并后）
+
+SQS-mix 相关文档已按「活文档 vs 归档」分工，避免 7 份重叠文档互相矛盾。
+
+### 活文档（读者按任务取用）
+
+| 文档 | 角色 | 何时读 |
+|---|---|---|
+| [`SQS-mixing固化进度.md`](SQS-mixing固化进度.md) | 设计/架构/风险/未完成项（本文） | 想理解全链路、为什么这么设计 |
+| [`SQS-受控重算BCC-Al-Nb-20261101.md`](SQS-受控重算BCC-Al-Nb-20261101.md) | 受控重算结果 + **§11 文献依据与冻结决定** | 想引用 ISIF 依据、L0/L1 数值、冻结决定 |
+| [`ISIF8方案-科学审查-20261027.md`](ISIF8方案-科学审查-20261027.md) | 改生产前的科学审查记录（ISIF=8 语义/源码判据/EDIFFG 量纲） | 改 `main_sqs.py` 默认前、写复现说明时 |
+| [`sqsgenerator 参数配置指南.md`](<sqsgenerator 参数配置指南.md>) | 工具参数参考（独立于时间线） | 需要 sqsgenerator 参数时 |
+
+### 归档（结论已被超越，保留原文供追溯）
+
+| 文档 | 原因 |
+|---|---|
+| [`archive-sqs-mix/SQS选点与参数依据-溯源-20261027.md`](archive-sqs-mix/SQS选点与参数依据-溯源-20261027.md) | 「5→3 点仅约定、参数仅约定有误」——受控重算后已实测取代（配方锁定，参数不再悬空） |
+| [`archive-sqs-mix/TB2J与SQS数据审计-20261025.md`](archive-sqs-mix/TB2J与SQS数据审计-20261025.md) | 「SQS 不能进 TDB」——受控重算后已部分解决（几何/网格/ISIF 已固定） |
+| [`archive-sqs-mix/reports-isif-sqs-20261102.md`](archive-sqs-mix/reports-isif-sqs-20261102.md) | 四模型对 ISIF 问题的原始输出——溯源过程证据，结论已并入 §11，不再当活文档 |
+
+### 下一步（3 层验证矩阵，见 `docs/SQS-ISIF8-验证矩阵-20261102.md` 待写）
+
+1. ISIF=2/7 自由度分解诊断（至少 x=0.5）；
+2. 端元参考态一致性核对（Vegard 各 VPA 先弛豫确认）；
+3. 32 站点有限尺寸 spot-check。
+
+通过后才放量池内 BCC 二元（先补 Cr/Hf/Ta/Zr 模板）。

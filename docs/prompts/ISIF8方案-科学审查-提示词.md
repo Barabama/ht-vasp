@@ -25,7 +25,7 @@
 1. `/nfs_hdd/2025/gaominliang/AGENTS.md`
 2. `/nfs_hdd/2025/gaominliang/ht-vasp/CLAUDE.md`
 3. `/nfs_hdd/2025/gaominliang/ht-vasp/docs/TB2J与SQS数据审计-20261025.md` §2（SQS 部分，L186 起）
-4. `/nfs_hdd/2025/gaominliang/ht-vasp/docs/SQS-mixing固化进度.md` §3.2（L140–160）与 §6.11（L420 起）
+4. `/nfs_hdd/2025/gaominliang/ht-vasp/docs/archive-sqs-mix/SQS-mixing固化进度.md` §3.2（L140–160）与 §6.11（L420 起）
 5. `/nfs_hdd/2025/gaominliang/ht-vasp/docs/legacy-qha-rebuild-report.md` §4.12.5（L1380 起，模板体积误差）、
    §8.0a(l)（L3283 起，形状弛豫判据写反的那次事故）
 6. 然后 `git status`。**不要 reset、clean、stash，不要覆盖或删除任何文件。**
@@ -228,7 +228,7 @@ ISIF 论证都只在"旧配方"上成立，改 ISIF 时必须同时说明配方�
 `git blame` 三处引入点（`13fb500` 2026-08-19、`cf93be6` 2026-08-22、
 `3832fc4` 2026-10-03）的 **commit body 全为空**；代码里唯一注释是
 `htvasp/sqs/maker.py:53` 的 `# SQS-mix uses a full cell relaxation in this milestone.`
-（陈述句，非理由）。`docs/SQS-mixing固化进度.md` L147/L428 也只是转述。
+（陈述句，非理由）。`docs/archive-sqs-mix/SQS-mixing固化进度.md` L147/L428 也只是转述。
 
 两个模板来源：
 - `/nfs_ssd/softwares/atat/examples/vasp.wrap` 与 `glue/vasp/vasp.wrap`：
