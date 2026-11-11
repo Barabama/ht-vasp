@@ -54,12 +54,8 @@ VASP_ARGS = {
     "vasp_gamma_cmd": "/bin/bash -c '. /etc/profile.d/modules.sh && module purge && module load vasp-cpu && srun vasp_gam'",
 }
 
-#: Same 16-element table as main_qha.py / main_dfpt_qha.py.
-MAGMOM = {
-    "Al": 1.0, "Co": 3.0, "Cr": 3.0, "Cu": 5.0, "Fe": 5.0, "Hf": 1.0,
-    "Mn": 5.0, "Mo": 3.0, "Nb": 3.0, "Ni": 2.0, "Re": 1.0, "Ta": 3.0,
-    "Ti": 3.0, "V": 3.0, "W": 3.0, "Zr": 1.0,
-}
+#: Initial moments (muB): single source of truth (htvasp.model.magmom).
+from htvasp.model.magmom import MAGMOM_BY_ELEMENT as MAGMOM
 
 #: A branch must beat the non-magnetic one by this much at the relaxed
 #: geometry.  Below it the two are indistinguishable at the accuracy of the

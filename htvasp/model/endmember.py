@@ -38,6 +38,7 @@ class Endmember:
             "Cr": "mp-90",      # BCC
             "Cu": "mp-30",      # FCC
             "Fe": "mp-13",      # BCC
+            "Hf": "mp-103",     # HCP
             "Mn": "mp-35",      # CBCC
             "Nb": "mp-75",      # BCC
             "Ni": "mp-23",      # FCC

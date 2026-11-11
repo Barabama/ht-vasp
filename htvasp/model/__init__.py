@@ -16,6 +16,13 @@ from htvasp.model.templates import (
     file_checksum,
     structure_checksum,
 )
+from htvasp.model.magmom import (
+    MAGMOM_BY_ELEMENT,
+    POOL_ELEMENTS,
+    magmom_table,
+    missing_moments,
+    staggered_moments,
+)
 from htvasp.model.dfpt_qha_recipe import Recipe, Validation, MissingRecipeField, RecipeInconsistent, load_pair
 from htvasp.model.dfpt_qha_pool import PoolEndpoint, PoolManifest, POOL_SCHEMA
 from htvasp.model.sqs_schema import (
@@ -82,4 +89,9 @@ __all__ = [
     "PoolEndpoint",
     "PoolManifest",
     "POOL_SCHEMA",
+    "MAGMOM_BY_ELEMENT",
+    "POOL_ELEMENTS",
+    "magmom_table",
+    "missing_moments",
+    "staggered_moments",
 ]

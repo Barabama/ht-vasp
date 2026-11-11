@@ -29,29 +29,12 @@ from pymatgen.core import Structure
 from pymatgen.io.vasp import Kpoints
 
 from htvasp.model.dfpt_qha_recipe import Recipe
+from htvasp.model.magmom import MAGMOM_BY_ELEMENT as _MAGMOM_BY_ELEMENT
 
-#: Initial moments per element (muB).  The full 16-element table from
-#: ``main_qha.py`` / the verified ``submit_tb2j.sh``, so the DFPT entries and
-#: the QHA/TB2J entries start from the same spin guess.  Only the seven pool
-#: elements are exercised today; the rest are carried for the shared pool.
-MAGMOM_BY_ELEMENT = {
-    "Al": 1.0,
-    "Co": 3.0,
-    "Cr": 3.0,
-    "Cu": 5.0,
-    "Fe": 5.0,
-    "Hf": 1.0,
-    "Mn": 5.0,
-    "Mo": 3.0,
-    "Nb": 3.0,
-    "Ni": 2.0,
-    "Re": 1.0,
-    "Ta": 3.0,
-    "Ti": 3.0,
-    "V": 3.0,
-    "W": 3.0,
-    "Zr": 1.0,
-}
+#: Initial moments per element (muB), re-exported from the single source of
+#: truth so every entry point (QHA / DFPT-QHA / SQS / W90 / spin screen)
+#: starts from the same spin guess.  See ``htvasp.model.magmom``.
+MAGMOM_BY_ELEMENT = dict(_MAGMOM_BY_ELEMENT)
 
 def expand_site_moments(
     structure: Structure,
