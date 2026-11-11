@@ -14,6 +14,15 @@ as the last manual copy.
 An endpoint present in both places is reported once per cluster; the manifest
 takes the later line, and ``--local-first`` puts the local row last so the
 cluster that is still writing to its tree wins.
+
+**One line per (cluster, endpoint), not per artifact.**  An endpoint that was
+rerun owns several ``ok: true`` analysis files, and the older ones carry no
+``qha_applicability`` at all.  Emitting a line for each of them used to be a
+silent data error: the rows were sorted alphabetically, ``build_manifest.py``
+takes the *later* line, and ``"unknown"`` sorts after ``"harmonic_..."`` -- so
+the weaker row won and a usable endpoint was recorded as unclassified
+(``BCC-Ta-Ta-2`` was the live case).  The survivor is now picked explicitly:
+prefer a row that carries ``qha_applicability``, then the newest artifact.
 """
 import glob
 import json
@@ -23,7 +32,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def scan(root: Path, cluster: str, rows: set[str]) -> int:
+def scan(root: Path, cluster: str, rows: dict[tuple[str, str], tuple]) -> int:
+    """One row per endpoint in this tree.
+
+    ``rows`` is keyed by ``(cluster, endpoint)`` and holds
+    ``(has_applicability, mtime, line)`` so that a rerun cannot shadow the run
+    that actually carries the verdict -- see the module docstring.
+    """
+
     found = 0
     for path in glob.glob(str(root / "*" / "dfpt-qhaflow" / "runs" / "*"
                              / "*-dfpt-qha.json")):
@@ -31,8 +47,14 @@ def scan(root: Path, cluster: str, rows: set[str]) -> int:
         if payload.get("ok") is not True:
             continue
         name = payload.get("endpoint") or Path(path).name.split("-dfpt-qha")[0]
-        rows.add("%s|%s|done %s|%s" % (name, cluster, cluster,
-                                       payload.get("qha_applicability") or "unknown"))
+        applicability = payload.get("qha_applicability")
+        line = "%s|%s|done %s|%s" % (name, cluster, cluster,
+                                     applicability or "unknown")
+        candidate = (1 if applicability else 0, Path(path).stat().st_mtime, line)
+        key = (cluster, name)
+        previous = rows.get(key)
+        if previous is None or candidate[:2] > previous[:2]:
+            rows[key] = candidate
         found += 1
     return found
 
@@ -52,7 +74,7 @@ def main(argv: list[str]) -> int:
     mirrors_only = "--mirrors-only" in flags
     local_first = "--local-first" in flags
 
-    rows: set[str] = set()
+    rows: dict[tuple[str, str], tuple] = {}
     mirrors = mirror_roots()
     local = (ROOT / "data" / "endpoints", args[0] if args else "local")
 
@@ -68,8 +90,9 @@ def main(argv: list[str]) -> int:
         print(f"{cluster:8s} {root}  {scan(root, cluster, rows)} artifacts",
               file=sys.stderr)
     out = Path(args[1]) if len(args) > 1 else Path("status.txt")
-    out.write_text("\n".join(sorted(rows)) + "\n")
-    print(len(rows))
+    lines = sorted(entry[2] for entry in rows.values())
+    out.write_text("\n".join(lines) + "\n")
+    print(len(lines))
     return 0
 
 
