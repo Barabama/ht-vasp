@@ -17,7 +17,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-W90 = "/nfs_ssd/softwares/wannier90/bin/wannier90.x"
+# The standalone wannier90.x used for replay.  The archived ``2-w90_static`` runs
+# were produced by VASP linked against the wannier90 **3.1.0** library, so the
+# replay has to use the same version or the DIS/localisation trajectory is not
+# comparable.  Note the layout: wannier90 is installed as unpacked source trees
+# under /nfs_ssd/softwares/wannier90/wannier90-<ver>/, not as a bin/ + lib/
+# prefix (the old .../wannier90/bin/ path no longer exists).  Override with
+# W90_EXE to force a different build.
+W90 = os.environ.get("W90_EXE", "/nfs_ssd/softwares/wannier90/wannier90-3.1.0/wannier90.x")
 MKL = "/opt/intel/oneapi/2025.3/lib"
 
 

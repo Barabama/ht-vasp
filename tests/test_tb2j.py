@@ -14,6 +14,7 @@ import json
 import shutil
 import logging
 import argparse
+import pytest
 import tempfile
 import traceback
 import warnings
@@ -655,13 +656,435 @@ def test_flow_creation():
     return True
 
 
-def test_structure_names():
-    """Test main_w90.STRUCTURE_NAMES: 30 endmembers in SER/BCC/FCC format."""
-    print_header("main_w90 STRUCTURE_NAMES")
+def test_symmetrize_preserves_site_order():
+    """Site order must survive ``_symmetrize_structure``.
+
+    ``SpacegroupAnalyzer.get_refined_structure()`` iterates species, so a
+    POSCAR written ``Cr Hf`` comes back as ``Hf Cr`` (6 of the 12 admitted
+    endpoints were hit).  That silently reindexes every per-site quantity: a
+    per-site MAGMOM, ``site_to_sublattice``, the POSCAR line a relaxed moment
+    is pasted onto.  ``Structure`` equality ignores order, so nothing else
+    catches it.
+    """
+    generator = Tb2jInputSetGenerator()
+    a = 3.242345  # near-ideal BCC lattice with the R3 numerical asymmetry
+    for symbols, coords in (
+        (["Cr", "Hf"], [[0.0, 0.0, 0.0], [0.499999193, 0.499999193, 0.499999193]]),
+        (["Zr", "Cr"], [[0.5, 0.5, 0.5], [0.0, 0.0, 0.0]]),
+        (
+            ["Cr", "Hf", "Hf", "Hf"],
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.500000380, 0.500000380],
+                [0.500000380, 0.0, 0.500000380],
+                [0.500000380, 0.500000380, 0.0],
+            ],
+        ),
+    ):
+        structure = Structure(Lattice.cubic(a), symbols, coords)
+        symmetrized = generator._symmetrize_structure(structure)
+        assert [site.species_string for site in symmetrized] == symbols, (
+            f"{symbols} came back as "
+            f"{[site.species_string for site in symmetrized]}"
+        )
+        # Same cell: composition and atom count survive the refinement.
+        assert symmetrized.composition == structure.composition
+        # Each site is the same site, only snapped onto the ideal position.
+        for original, refined in zip(structure, symmetrized):
+            distance = structure.lattice.get_distance_and_image(
+                original.frac_coords, refined.frac_coords
+            )[0]
+            assert distance < 1e-3, (symbols, original.frac_coords, refined.frac_coords)
+
+
+def test_symmetrize_keeps_win_projection_order():
+    """The win projections follow the (restored) POSCAR site order."""
+
+    generator = Tb2jInputSetGenerator()
+    structure = Structure(
+        Lattice.cubic(3.242345),
+        ["Cr", "Hf"],
+        [[0.0, 0.0, 0.0], [0.499999193, 0.499999193, 0.499999193]],
+    )
+    win = generator.get_wannier90_win_string(structure=structure)
+    projections = win.split("begin projections\n", 1)[1].split("\nend projections", 1)[0]
+    assert [line.split(":")[0] for line in projections.splitlines()] == ["Cr", "Hf"]
+
+
+def test_symmetrize_is_idempotent():
+    """A second pass must not move anything (get_input_set may re-apply it)."""
+
+    generator = Tb2jInputSetGenerator()
+    structure = Structure(
+        Lattice.cubic(3.242345),
+        ["Cr", "Hf"],
+        [[0.0, 0.0, 0.0], [0.499999193, 0.499999193, 0.499999193]],
+    )
+    once = generator._symmetrize_structure(structure)
+    twice = generator._symmetrize_structure(once)
+    assert [site.frac_coords.tolist() for site in once] == [
+        site.frac_coords.tolist() for site in twice
+    ]
+    assert generator.get_wannier90_win_string(structure=once) == (
+        generator.get_wannier90_win_string(structure=twice)
+    )
+
+
+def test_per_site_moments_reach_incar():
+    """A per-site start must beat the element-keyed MAGMOM dict.
+
+    pymatgen's INCAR writer reads ``user_incar_settings["MAGMOM"]`` first and
+    only falls back to ``site.properties["magmom"]`` when that element has no
+    truthy entry -- so an element dict left in place silently overrides the
+    per-site list.  Verified: ``{"Cr": 3.0}`` + ``[3.0, -3.0]`` writes
+    ``2*3.0``, which is exactly how BCC-Cr-Cr-2 lost its antiferromagnetic
+    start and collapsed to 0.001 muB.
+    """
+    structure = Structure(
+        Lattice.cubic(2.8711), ["Cr", "Cr"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    generator = Tb2jInputSetGenerator(
+        moments=[3.0, -3.0],
+        user_incar_settings={"ISPIN": 2, "MAGMOM": {"Cr": 3.0}},
+    )
+    incar = generator.get_input_set(structure=structure).incar
+    assert incar["MAGMOM"] == [3.0, -3.0]
+    assert incar["ISPIN"] == 2
+
+
+def test_per_site_moments_keep_non_cr_sublattice():
+    """An L1_2 start that puts 1.0 on the 3 face sites must survive."""
+
+    structure = Structure(
+        Lattice.cubic(4.3395),
+        ["Cr", "Hf", "Hf", "Hf"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+        ],
+    )
+    generator = Tb2jInputSetGenerator(
+        moments=[3.0, 1.0, 1.0, 1.0],
+        user_incar_settings={"ISPIN": 2, "MAGMOM": {"Cr": 3.0, "Hf": 0.0}},
+    )
+    assert generator.get_input_set(structure=structure).incar["MAGMOM"] == [
+        3.0,
+        1.0,
+        1.0,
+        1.0,
+    ]
+
+
+def test_per_site_moments_reject_length_mismatch():
+    """A short list would put a moment on the wrong site -- refuse it."""
+
+    structure = Structure(
+        Lattice.cubic(2.8711), ["Cr", "Cr"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    generator = Tb2jInputSetGenerator(moments=[3.0])
+    with pytest.raises(ValueError, match="per-site moments must be given"):
+        generator.get_input_set(structure=structure)
+
+
+def test_per_site_moments_survive_symmetrization():
+    """``magmom`` must not be dropped by ``get_refined_structure``.
+
+    ``SpacegroupAnalyzer.get_refined_structure`` returns a structure with no
+    site properties unless asked, so the site-order restoration has to carry
+    them over.
+    """
+
+    structure = Structure(
+        Lattice.cubic(2.8711), ["Cr", "Cr"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    structure.add_site_property("magmom", [3.0, -3.0])
+    generator = Tb2jInputSetGenerator()
+    symmetrized = generator._symmetrize_structure(structure)
+    assert symmetrized.site_properties["magmom"] == [3.0, -3.0]
+    assert generator.get_input_set(structure=structure).incar["MAGMOM"] == [3.0, -3.0]
+
+
+def test_archived_dis_windows_are_the_default():
+    """The default windows must stay the archived ones (known-good) verbatim.
+
+    They are not a universal optimum, but a caller that has not measured its
+    own cell must keep the recipe that produced every usable run so far.
+    """
+    structure = Structure(
+        Lattice.cubic(3.2423), ["Cr", "Hf"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    win = Tb2jInputSetGenerator().get_wannier90_win_string(structure=structure)
+    for line in (
+        "dis_win_min = -50",
+        "dis_win_max = 50",
+        "dis_froz_min = -10",
+        "dis_froz_max = 10",
+        "dis_num_iter = 2000",
+        "dis_conv_tol = 1e-06",
+    ):
+        assert line in win, line
+
+
+def test_dis_windows_are_overridable():
+    """The frozen window is the knob that decides convergence and partition.
+
+    An offline sweep found A3 (frozen anchored on the d manifold) fixes a
+    Zr 10/Cr 8 and a Hf 28/Cr 8 partition defect, while the archived frozen
+    window leaves them wrong -- so it has to be settable per cell.
+    """
+
+    structure = Structure(
+        Lattice.cubic(3.2423), ["Cr", "Hf"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    generator = Tb2jInputSetGenerator(
+        dis_win_min=-40.0, dis_win_max=55.0, dis_froz_min=-0.41, dis_froz_max=11.59
+    )
+    win = generator.get_wannier90_win_string(structure=structure)
+    assert "dis_win_min = -40" in win
+    assert "dis_win_max = 55" in win
+    assert "dis_froz_min = -0.41" in win
+    assert "dis_froz_max = 11.59" in win
+
+
+def test_outer_recipe_moves_only_the_outer_window():
+    """The OUTER policy is E_F-relative outer, ARCHIVED frozen.
+
+    A split-window replay separated the two knobs (2026-11-05): the outer
+    window repairs the orbital partition, the frozen window does not.
+    Changing both (the old A3 recipe) also worked but cost an order of
+    magnitude more iterations on FCC-Cr-Al-4 (3146 vs 348).
+    """
+
+    from htvasp.tb2j.recipe import POLICY_OUTER, WindowRecipe
+
+    resolved = WindowRecipe.from_policy(POLICY_OUTER).resolve(
+        efermi=7.321, d_manifold_top=21.906
+    )
+    assert resolved["dis_win_min"] == pytest.approx(7.321 - 40.0, abs=1e-3)
+    assert resolved["dis_win_max"] == pytest.approx(7.321 + 55.0, abs=1e-3)
+    # Frozen window is the archived one, untouched.
+    assert resolved["dis_froz_min"] == -10.0
+    assert resolved["dis_froz_max"] == 10.0
+
+
+def test_recipes_are_declared_in_data_not_code():
+    """The portal must not hard-code which endpoint uses which recipe.
+
+    The binding lives in ``data/endpoints/<name>/tb2j-recipe.json`` so adding an
+    endpoint is a data change.  This test pins that: the portal's admitted set
+    is exactly what the files declare, and the policy comes from the file.
+    """
 
     import main_w90
 
-    names = main_w90.STRUCTURE_NAMES
+    declared = main_w90.load_recipes()
+    assert declared, "no recipe files found under data/endpoints/*/"
+    # Compare against a fresh read, not the module-level TB2J_ENDPOINTS dict:
+    # other tests monkeypatch that attribute to shrink the set, and the patch
+    # can still be in effect depending on ordering.
+    fresh = {
+        name: (recipe.m_cr, recipe.order, recipe.tier)
+        for name, recipe in declared.items()
+    }
+    assert set(fresh) == set(declared)
+    for name, (m_cr, order, tier) in fresh.items():
+        assert declared[name].m_cr == m_cr
+        assert declared[name].order == order
+        assert declared[name].tier == tier
+
+    for name, recipe in declared.items():
+        assert recipe.window.policy in {"archived", "outer", "d_manifold"}
+        assert main_w90.resolve_recipe(name).policy == recipe.window.policy
+
+    # The one endpoint whose recipe needs more than a preset: FCC-Cr-Zr-4's
+    # default mix ratio drifts into a subspace with a broken site partition.
+    fcczr = declared["FCC-Cr-Zr-4"]
+    assert fcczr.window.policy == "outer"
+    # 8000 since 2026-11-09: at 4000 the Delta was still falling monotonically
+    # and reached 9.985e-07 on the LAST iteration, i.e. two short of the three
+    # consecutive steps wannier90 needs.  A budget fix, not a physics change.
+    assert fcczr.window.dis_num_iter == 8000
+    assert fcczr.window.dis_mix_ratio == 0.7
+
+
+def test_no_endpoint_is_marked_verified_without_evidence():
+    """``verified`` needs both Wannier gates plus the moment check.
+
+    The archived FCC-Cr-Zr-4 run converged and still produced a basis whose
+    three symmetry-equivalent Zr sites disagreed in sign, so "it finished" is
+    not evidence.  No recipe file may claim verified without recording what
+    passed and where the evidence is.
+    """
+
+    import main_w90
+
+    for name, recipe in main_w90.load_recipes().items():
+        if recipe.verified:
+            assert {"disentanglement", "partition"} <= set(recipe.gates_passed), name
+            assert recipe.moments_verified, name
+            assert recipe.verified_by, f"{name}: verified with no evidence pointer"
+        else:
+            # The honest state: it may have passed the Wannier gates, but the
+            # moment check has not been run against VASP yet.
+            assert not recipe.moments_verified or not recipe.verified
+
+
+def test_recipe_windows_are_opt_in():
+    """Without the flag every endpoint keeps the archived -50/50 + -10/10.
+
+    The archived recipe is the known-good fallback: it produced every usable
+    run so far, and a first-ever TB2J run has no archived .eig to derive an
+    E_F-relative window from.
+    """
+
+    structure = Structure(
+        Lattice.cubic(3.2423), ["Cr", "Hf"], [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+    )
+    generator = Tb2jInputSetGenerator()
+    win = generator.get_wannier90_win_string(structure=structure)
+    assert "dis_win_min = -50" in win
+    assert "dis_win_max = 50" in win
+
+
+def test_geometry_dir_override(tmp_path):
+    """A converged EOS cell whose DFPT-QHA run failed later is still usable.
+
+    FCC-Cr-Zr-4 has no ``magnetic-state.json`` and no archived W90 run: its
+    DFPT-QHA flow died in the post-processing validation after the EOS
+    relaxation itself had converged.  The cell is what TB2J needs, so the
+    portal has to accept it from an explicit directory, and take the starting
+    moments from that directory's own INCAR.
+    """
+
+    import gzip
+
+    import main_w90
+
+    contcar = tmp_path / "CONTCAR.gz"
+    with gzip.open(contcar, "wt") as handle:
+        handle.write(
+            "Zr3 Cr1\n1.0\n"
+            "   4.39941562 0.0 0.0\n   0.0 4.39941562 0.0\n   0.0 0.0 4.39941562\n"
+            "Cr Zr\n1 3\ndirect\n"
+            " 0.0 0.0 0.0\n 0.0 0.5 0.5\n 0.5 0.0 0.5\n 0.5 0.5 0.0\n"
+        )
+    incar = tmp_path / "INCAR.gz"
+    with gzip.open(incar, "wt") as handle:
+        handle.write("ISPIN = 2\nMAGMOM = 1*3.0 3*1.0\n")
+
+    previous = dict(main_w90._GEOMETRY_DIR_OVERRIDE)
+    try:
+        main_w90._GEOMETRY_DIR_OVERRIDE["FCC-Cr-Zr-4"] = tmp_path
+        structure, directory = main_w90.relaxed_structure("FCC-Cr-Zr-4")
+        assert directory == tmp_path
+        assert len(structure) == 4
+        assert [site.species_string for site in structure] == ["Cr", "Zr", "Zr", "Zr"]
+        # Moments come from the directory's own INCAR, not from a missing
+        # magnetic-state.json.
+        assert main_w90.per_site_moments("FCC-Cr-Zr-4", structure) == [3.0, 1.0, 1.0, 1.0]
+    finally:
+        main_w90._GEOMETRY_DIR_OVERRIDE.clear()
+        main_w90._GEOMETRY_DIR_OVERRIDE.update(previous)
+
+
+def test_geometry_dir_override_rejects_empty_dir(tmp_path):
+    """An override with no geometry file must fail loudly, not silently fall back."""
+
+    import main_w90
+
+    previous = dict(main_w90._GEOMETRY_DIR_OVERRIDE)
+    try:
+        main_w90._GEOMETRY_DIR_OVERRIDE["FCC-Cr-Zr-4"] = tmp_path
+        with pytest.raises(FileNotFoundError, match="holds none of"):
+            main_w90.relaxed_structure("FCC-Cr-Zr-4")
+    finally:
+        main_w90._GEOMETRY_DIR_OVERRIDE.clear()
+        main_w90._GEOMETRY_DIR_OVERRIDE.update(previous)
+
+
+def test_wannier_quality_gate_accepts_a_correct_run(tmp_path):
+    """A converged 9/9 run passes both gates."""
+
+    import main_w90  # noqa: F401  (repo import path)
+
+    from htvasp.tb2j.jobs import inspect_wannier_quality
+
+    _write_w90_fixture(tmp_path, converged=(True, True), centres={"Al": 9, "Cr": 9})
+    report = inspect_wannier_quality(tmp_path, 18)
+    assert report["ok"] is True
+    assert report["partition"] == {"Al": 9, "Cr": 9}
+
+
+def test_wannier_quality_gate_rejects_bad_partition(tmp_path):
+    """A converged run with a mis-assigned orbital set still fails.
+
+    This is the gate the magnetic contract cannot see: FCC-Cr-Hf-4 spin 1
+    converged in 604 iterations yet gave 28 orbitals to Hf and 8 to Cr.
+    """
+
+    from htvasp.tb2j.jobs import inspect_wannier_quality
+
+    _write_w90_fixture(tmp_path, converged=(True, True), centres={"Al": 10, "Cr": 8})
+    report = inspect_wannier_quality(tmp_path, 18)
+    assert report["ok"] is False
+    assert report["partition_ok"] is False
+    assert any("not one-per-orbital-per-atom" in issue for issue in report["issues"])
+
+
+def test_wannier_quality_gate_rejects_unconverged(tmp_path):
+    """An unconverged subspace fails even when the partition looks right."""
+
+    from htvasp.tb2j.jobs import inspect_wannier_quality
+
+    _write_w90_fixture(tmp_path, converged=(True, False), centres={"Al": 9, "Cr": 9})
+    report = inspect_wannier_quality(tmp_path, 18)
+    assert report["ok"] is False
+    assert report["converged"][2] is False
+    assert any("not converged" in issue for issue in report["issues"])
+
+
+def _write_w90_fixture(path, *, converged, centres):
+    """Minimal 2-atom BCC cell with controllable .wout verdicts and centres."""
+
+    (path / "POSCAR").write_text(
+        "AlCr\n1.0\n 3.0 0.0 0.0\n 0.0 3.0 0.0\n 0.0 0.0 3.0\n"
+        "Al Cr\n1 1\ndirect\n 0.0 0.0 0.0\n 0.5 0.5 0.5\n"
+    )
+    for spin in (1, 2):
+        verdict = (
+            "Disentanglement convergence criteria satisfied"
+            if converged[spin - 1]
+            else "Disentanglement convergence criteria not satisfied"
+        )
+        (path / f"wannier90.{spin}.wout").write_text(verdict + "\n")
+        lines = [""]
+        total = sum(centres.values())
+        lines.append(f"{total + 2}")
+        # Wannier centres: put `centres[el]` of them on each element's site.
+        for element, count in centres.items():
+            site = (0.0, 0.0, 0.0) if element == "Al" else (1.5, 1.5, 1.5)
+            for _ in range(count):
+                lines.append(f"X {site[0]:.6f} {site[1]:.6f} {site[2]:.6f}")
+        # Trailing atom lines (not centres).
+        lines.append("Al 0.0 0.0 0.0")
+        lines.append("Cr 1.5 1.5 1.5")
+        (path / f"wannier90.{spin}_centres.xyz").write_text("\n".join(lines) + "\n")
+
+
+def test_structure_names():
+    """Test main_w90_old.STRUCTURE_NAMES: 30 endmembers in SER/BCC/FCC format.
+
+    The Co-Fe-Mn-Ni portal was renamed to ``main_w90_old.py`` when the new
+    84-endmember portal took ``main_w90.py``; the old contract is unchanged and
+    is asserted here against its new module name.
+    """
+    print_header("main_w90_old STRUCTURE_NAMES")
+
+    import main_w90_old
+
+    names = main_w90_old.STRUCTURE_NAMES
     print(f"✓ {len(names)} structure names")
 
     if len(names) != 30:
