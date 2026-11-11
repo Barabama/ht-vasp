@@ -240,3 +240,7 @@ job_*/
 vasprun
 *store*.json
 output/
+
+# Slurm / runner scratch, produced by sbatch --wrap and gather_status
+slurm-*.out
+status.txt
