@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -96,3 +97,253 @@ def test_a_collapsed_magnetic_run_is_flagged(tmp_path, monkeypatch):
                          / "magnetic-state.json").read_text())
     assert record["kind"] == "nonmagnetic"
     assert "expects a magnetic branch" in record["warning"]
+
+# --------------------------------------------------------------------------
+# Volume scan (schema v2)
+# --------------------------------------------------------------------------
+
+def _volume_outcar(root: Path, run_id: str, index: int, moments: list[float],
+                   cell_volume: float, n_ions: int) -> Path:
+    """A volume job's OUTCAR holding one magnetization block and its cell volume.
+
+    ``volume of cell`` is printed for the primitive cell first and the
+    calculation cell last (the largest value), which is what the scanner reads.
+    """
+    directory = (root / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+                 / "runs" / run_id / f"{index}-DFPT_volume_{index}" / "7")
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = "\n".join(f"    {i + 1}      0.00   0.00   0.00  {v:8.3f}"
+                     for i, v in enumerate(moments))
+    text = (
+        "  volume of cell :      9.860\n"
+        f"  volume of cell :  {cell_volume:10.2f}\n"
+        f"   number of dos      NEDOS =    301   number of ions     NIONS = {n_ions}\n"
+        " magnetization (x)\n\n# of ion       s       p       d       tot\n"
+        "------------------------------------------\n"
+        f"{rows}\n"
+        "--------------------------------------------------\n"
+    )
+    path = directory / "OUTCAR.gz"
+    with gzip.open(path, "wt") as handle:
+        handle.write(text)
+    return path
+
+
+def _analysis(root: Path, run_id: str, volumes: list[float],
+              n_mesh: list[int], n_modes: list[int], n_atoms_cell: int = 2) -> Path:
+    run = (root / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+           / "runs" / run_id)
+    run.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "ok": True,
+        "schema_version": "htvasp-dfpt-qha-analysis/v1",
+        "temperatures": [0.0, 1000.0],
+        "volumes": volumes,
+        "n_atoms_cell": n_atoms_cell,
+        "qha_applicability": "finite_q_soft_mode",
+        "equilibrium_volume_angstrom3": [volumes[-1], volumes[-1]],
+        "mesh_diagnostics": [
+            {"index": i, "n_mesh_imaginary_modes": a, "n_modes": b}
+            for i, (a, b) in enumerate(zip(n_mesh, n_modes))
+        ],
+        "volume_stability": [
+            {"index": i, "status": "finite_q_soft_mode"} for i in range(len(volumes))
+        ],
+        "free_energies_eV": [[0.0, 0.0] for _ in volumes],
+    }
+    path = run / "BCC-X-X-2-dfpt-qha.json"
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def test_volume_scan_is_opt_in_and_leaves_v1_default(tmp_path, monkeypatch):
+    """Without --volume-scan the record must stay exactly the old schema."""
+    run = "r1"
+    _volume_outcar(tmp_path, run, 1, [0.0, 0.0], 30.0, 2)
+    (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow" / "runs"
+     / run / "1-EOS_equilibrium_relaxation").mkdir(parents=True)
+    eos = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+           / "runs" / run / "1-EOS_equilibrium_relaxation" / "OUTCAR.gz")
+    with gzip.open(eos, "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     0.000\n"
+                     "    2      0.00   0.00   0.00     0.000\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "nonmagnetic"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2"]) == 0
+    record = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                         / "magnetic-state.json").read_text())
+    assert record["schema"] == "htvasp-magnetic-state/v1"
+    assert "volume_scan" not in record
+
+
+def test_volume_scan_records_peak_and_flags_equilibrium_only_verdict(tmp_path, monkeypatch):
+    """A nonmagnetic equilibrium cell with a magnetic volume must be flagged."""
+    run = "r2"
+    _analysis(tmp_path, run, [40.0, 43.0, 46.0], [80, 2, 0], [336, 336, 336])
+    _volume_outcar(tmp_path, run, 1, [0.0, 0.0], 40.0 * 8, 16)
+    _volume_outcar(tmp_path, run, 2, [0.384] * 8 + [0.817] * 8, 43.0 * 8, 16)
+    _volume_outcar(tmp_path, run, 3, [0.433] * 8 + [0.956] * 8, 46.0 * 8, 16)
+    eos_dir = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+               / "runs" / run / "1-EOS_equilibrium_relaxation")
+    eos_dir.mkdir(parents=True)
+    with gzip.open(eos_dir / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00    -0.000\n"
+                     "    2      0.00   0.00   0.00    -0.000\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "nonmagnetic"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2", "--volume-scan"]) == 0
+    record = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                         / "magnetic-state.json").read_text())
+    assert record["schema"] == "htvasp-magnetic-state/v2"
+    scan = record["volume_scan"]
+    assert scan["available"] is True
+    assert scan["n_volumes_scanned"] == 3
+    assert scan["peak_abs_muB_any_volume"] == pytest.approx(0.956)
+    assert scan["peak_volume_index"] == 2
+    assert scan["volumes"][2]["n_imaginary"] == 0
+    assert scan["volumes"][0]["n_imaginary"] == 80
+    assert "volume_scan_warning" in record
+    assert record["kind"] == "nonmagnetic"
+
+
+def test_volume_scan_skips_gracefully_without_outcars(tmp_path, monkeypatch):
+    """Only the analysis JSON mirrored: no volume OUTCAR, but no crash."""
+    run = "r3"
+    _analysis(tmp_path, run, [40.0, 43.0], [10, 0], [336, 336])
+    eos_dir = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+               / "runs" / run / "1-EOS_equilibrium_relaxation")
+    eos_dir.mkdir(parents=True)
+    with gzip.open(eos_dir / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     0.000\n"
+                     "    2      0.00   0.00   0.00     0.000\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "nonmagnetic"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2", "--volume-scan"]) == 0
+    record = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                         / "magnetic-state.json").read_text())
+    assert record["volume_scan"]["available"] is False
+    assert "no per-volume OUTCAR" in record["volume_scan"]["reason"]
+
+
+def test_volume_scan_follows_the_newest_analysis_run(tmp_path, monkeypatch):
+    """The scan must read the run the equilibrium record came from, not another."""
+    _analysis(tmp_path, "old", [50.0], [1], [20])
+    _volume_outcar(tmp_path, "old", 1, [1.5, 1.5], 50.0 * 8, 16)
+    newer = _analysis(tmp_path, "new", [40.0], [7], [20])
+    os.utime(newer, (2_000_000_000, 2_000_000_000))
+    _volume_outcar(tmp_path, "new", 1, [0.0, 0.0], 40.0 * 8, 16)
+    eos_dir = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+               / "runs" / "new" / "1-EOS_equilibrium_relaxation")
+    eos_dir.mkdir(parents=True)
+    with gzip.open(eos_dir / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     0.000\n"
+                     "    2      0.00   0.00   0.00     0.000\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "nonmagnetic"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2", "--volume-scan"]) == 0
+    record = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                         / "magnetic-state.json").read_text())
+    assert record["volume_scan"]["run_id"] == "new"
+    assert record["volume_scan"]["peak_abs_muB_any_volume"] == pytest.approx(0.0)
+
+
+def test_plain_rerun_carries_a_previous_volume_scan_forward(tmp_path, monkeypatch):
+    """Without --volume-scan the record must keep the scan a previous run wrote.
+
+    ``magnetic-state.json`` is untracked data: regenerating it with ``--pool``
+    would otherwise drop the only record of the six non-equilibrium volumes.
+    """
+    run = "r4"
+    _analysis(tmp_path, run, [40.0, 43.0], [80, 0], [336, 336])
+    _volume_outcar(tmp_path, run, 1, [0.0, 0.0], 40.0 * 8, 16)
+    _volume_outcar(tmp_path, run, 2, [0.9, 0.9], 43.0 * 8, 16)
+    eos_dir = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+               / "runs" / run / "1-EOS_equilibrium_relaxation")
+    eos_dir.mkdir(parents=True)
+    with gzip.open(eos_dir / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     0.000\n"
+                     "    2      0.00   0.00   0.00     0.000\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "nonmagnetic"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2", "--volume-scan"]) == 0
+    scanned = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                          / "magnetic-state.json").read_text())
+    assert scanned["volume_scan"]["peak_abs_muB_any_volume"] == pytest.approx(0.9)
+
+    # A later plain rerun (no --volume-scan) must not lose it.
+    assert M.main(["-n", "BCC-X-X-2"]) == 0
+    carried = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                          / "magnetic-state.json").read_text())
+    assert carried["schema"] == "htvasp-magnetic-state/v2"
+    assert carried["volume_scan"]["peak_abs_muB_any_volume"] == pytest.approx(0.9)
+    assert carried["volume_scan"]["carried_forward"] is True
+    assert "volume_scan_warning" in carried
+
+
+def test_carried_forward_scan_is_marked_stale_when_the_run_changed(tmp_path, monkeypatch):
+    """A different run must not inherit an old volume series silently."""
+    old_run = "old"
+    _analysis(tmp_path, old_run, [40.0], [10], [20])
+    _volume_outcar(tmp_path, old_run, 1, [1.5, 1.5], 40.0 * 8, 16)
+    eos_dir = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+               / "runs" / old_run / "1-EOS_equilibrium_relaxation")
+    eos_dir.mkdir(parents=True)
+    with gzip.open(eos_dir / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     1.500\n"
+                     "    2      0.00   0.00   0.00     1.500\n")
+    pool = tmp_path / "pool.json"
+    pool.write_text(json.dumps({"endpoints": {"BCC-X-X-2": {
+        "recipe": {"magnetic_policy": "confirmed_branch"}, "n_atoms": 2}}}))
+    monkeypatch.setattr(M, "POOL", pool)
+    monkeypatch.setattr(M, "ROOT", tmp_path)
+
+    assert M.main(["-n", "BCC-X-X-2", "--volume-scan"]) == 0
+    # A newer run appears with its own (nonmagnetic) relaxation.
+    eos_dir2 = (tmp_path / "data" / "endpoints" / "BCC-X-X-2" / "dfpt-qhaflow"
+                / "runs" / "new" / "1-EOS_equilibrium_relaxation")
+    eos_dir2.mkdir(parents=True)
+    with gzip.open(eos_dir2 / "OUTCAR.gz", "wt") as handle:
+        handle.write(" magnetization (x)\n\n# of ion       s       p       d       tot\n"
+                     "------------------------------------------\n"
+                     "    1      0.00   0.00   0.00     0.000\n"
+                     "    2      0.00   0.00   0.00     0.000\n")
+    import time
+    time.sleep(0.01)
+    assert M.main(["-n", "BCC-X-X-2"]) == 0
+    carried = json.loads((tmp_path / "data" / "endpoints" / "BCC-X-X-2"
+                          / "magnetic-state.json").read_text())
+    assert carried["volume_scan"]["carried_forward"] is True
+    assert carried["volume_scan"]["stale"] is True
+    assert "old" in carried["volume_scan"]["note"]
