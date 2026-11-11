@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any, Mapping
 from pymatgen.core import Structure
 
 from htvasp.model import (
+    MAGMOM_BY_ELEMENT,
     SqsPlan,
     SqsSystem,
     TemplateRecord,
@@ -47,19 +49,49 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s[%(levelname)s]%(mess
 log = logging.getLogger("main_sqs")
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_ENDMEMBER_ROOT = PROJECT_ROOT / "data" / "endmembers"
-DEFAULT_TEMPLATE_ROOT = PROJECT_ROOT / "data" / "poscars"
 
-# First production scope: binary BCC_A2 systems in the Al-Nb-Ti-V database.
-# FCC/HCP and magnetic Co-Fe-Mn-Ni systems require a separate CALPHAD mapping
-# decision and are deliberately not included in the default SQS batch.
+
+def _root_from_env(variable: str, default: Path) -> Path:
+    """Honour an explicit override, else use the in-repo default.
+
+    ``HTVASP_SQS_ENDMEMBER_ROOT`` exists so the CLI tests can exercise the
+    command surface against a scratch tree.  Without it the tests would read
+    whatever real batch happens to sit in ``data/endmembers``, so bumping
+    ``SQS_RECIPE_VERSION`` would fail them for the (correct) reason that the
+    on-disk manifest is stale -- a data-layout accident, not a CLI defect.
+    """
+
+    override = os.environ.get(variable)
+    return Path(override).expanduser().resolve() if override else default
+
+
+DEFAULT_ENDMEMBER_ROOT = _root_from_env(
+    "HTVASP_SQS_ENDMEMBER_ROOT", PROJECT_ROOT / "data" / "endmembers"
+)
+DEFAULT_TEMPLATE_ROOT = _root_from_env(
+    "HTVASP_SQS_TEMPLATE_ROOT", PROJECT_ROOT / "data" / "poscars"
+)
+
+# SQS mixing targets binary disordered substitutional alloys.  The endmember
+# pool is the seven elements of ``config/dfpt_qha_batches/MANIFEST.md``
+# (Al Cr Hf Nb Ta Ti Zr), so the production scope is every unordered pair of
+# them -- 21 in all, listed once per pair below.
+#
+# This list is NOT the 84-endmember list.  84 counts DFPT-QHA endmembers
+# (BCC/B2 28 + FCC-L1_2 49 + SER 7); an SQS mixing curve is a property of one
+# element pair within one phase, and consumes a handful of composition
+# points, so the target is 21 pairs, not 84 entries.
+#
+# The previous list was the Al-Nb-Ti-V quaternary (six pairs, three of them
+# containing V).  V is not in the pool, so those three were computed for
+# nothing, and eighteen pool pairs were never configured.
+POOL_ELEMENTS = ("Al", "Cr", "Hf", "Nb", "Ta", "Ti", "Zr")
+BCC_PHASE = "BCC"
+
 STRUCTURE_NAMES = [
-    "BCC-Al-Nb",
-    "BCC-Al-Ti",
-    "BCC-Al-V",
-    "BCC-Nb-Ti",
-    "BCC-Nb-V",
-    "BCC-Ti-V",
+    f"{BCC_PHASE}-{a}-{b}"
+    for index, a in enumerate(POOL_ELEMENTS)
+    for b in POOL_ELEMENTS[index + 1 :]
 ]
 
 PORTAL_ACTIONS = (
@@ -76,8 +108,33 @@ SQS_ENGINE = "sqsgenerator"
 SQS_ITERATIONS = 10000
 SQS_SEED = 0
 SQS_POTCAR_FUNCTIONAL = "PBE"
-SQS_RELAX_RECIPROCAL_DENSITY = 64
-SQS_STATIC_RECIPROCAL_DENSITY = 64
+
+#: k-mesh density for the SQS stages, in **atomate2's** ``reciprocal_density``
+#: units: k-points per A^-3 of *reciprocal* cell.  (``atomate2/vasp/sets/base.py``
+#: -> ``pymatgen/io/vasp/sets.py`` ``Kpoints.automatic_density_by_vol``, which
+#: computes ``kppa = density * V_reciprocal * N_atoms``.)
+#:
+#: **This is NOT "k points per inverse Angstrom".**  Using the naive
+#: ``k_i = round(density / |a_i|)`` reading inflates the mesh by more than an
+#: order of magnitude on a supercell.  Measured on the two cells this workflow
+#: actually uses:
+#:
+#:     cell                     density=64      density=200
+#:     16-site 2x2x2            (3,3,3) 27      (5,5,5) 125
+#:     32-site 4x2x2            (1,3,3)  9      (2,5,5)  50
+#:
+#: **200 is atomate2's ``reciprocal_density_metal``** -- the value for metallic
+#: systems, which is what SQS mixing targets (BCC-Al-Nb has ISMEAR=1 and no
+#: gap).  The project's own convergence harness ``CMCH_at_CoNi-LDH-S/conv_test.py``
+#: (54ce00e) already swept 32-200 with 200 as the reference and a <1 meV/atom
+#: criterion.
+#:
+#: History worth keeping: these sat at **64** -- atomate2's *non-metal* default,
+#: copied without a recorded justification -- which on the 32-site cell is only
+#: 9 k-points, i.e. *coarser* than the 2x4x4 (32-point) mesh the controlled
+#: experiments used.  So the old production value was not merely unverified; it
+#: was smaller than the mesh everything else was validated against.
+SQS_RELAX_RECIPROCAL_DENSITY = 200
 SQS_FLOW_ROOT = "/nfs_ssd/tmp"
 SQS_VASP_COMMAND = "srun vasp_std"
 SQS_CONDA_ENV = str(PROJECT_ROOT / ".conda")
@@ -86,47 +143,60 @@ SQS_SLURM_PARTITION = "partCPU"
 SQS_SLURM_NTASKS = 32
 SQS_SLURM_MEMORY = "64G"
 SQS_SLURM_TIME = "48:00:00"
-SQS_RECIPE_VERSION = "main_sqs-v3"
+SQS_RECIPE_VERSION = "main_sqs-v4"
+#: 8 = ions + isotropic volume, cell shape locked.  This is the frozen
+#: production protocol: the disordered phase has no macroscopic shape
+#: anisotropy, and allowing shape relaxation pulls finite SQS cells into
+#: non-cubic minima (a/b 1.12-1.34) whose energy is a 1/N finite-size effect.
+SQS_RELAX_ISIF = 8
 SQS_SLURM_LOG_NAME = "slurm-sqsflow.log"
 
+# Aligned with the controlled-rerun recipe (``scripts/sqs_controlled_rerun.py``)
+# that produced the v3-v6 evidence.  Anything that differs here is a different
+# energy surface: the earlier 400 eV / ALGO=Fast / ISYM=0 / LREAL=Auto relax was
+# never the recipe the ISIF=8 decision was validated on.
 DEFAULT_GLOBAL_INCAR: dict[str, Any] = {
-    "ENCUT": 400,
+    "ENCUT": 520,
     "ISTART": 0,
     "ICHARG": 2,
-    "PREC": "Normal",
+    "PREC": "Accurate",
     "ISMEAR": 1,
     "SIGMA": 0.2,
-    "ALGO": "Fast",
-    "NELM": 100,
+    "ALGO": "Normal",
+    "NELM": 200,
     "NELMIN": 6,
     "NELMDL": -6,
     "IBRION": 2,
-    "ISIF": 2,
-    "NSW": 10,
+    "ISIF": 8,          # mirrored from SQS_RELAX_ISIF; both passes relax ions + isotropic volume
+    "NSW": 200,
     "POTIM": 0.2,
-    "EDIFF": 1e-5,
-    "EDIFFG": -0.05,
+    "EDIFF": 1e-6,
+    "EDIFFG": -0.01,    # tightened: -0.05 left up to 3 kB residual pressure
     "ISPIN": 2,
-    "ISYM": 0,
-    "LREAL": "Auto",
+    "ISYM": 2,
+    "LREAL": False,
+    "LASPH": True,
+    "LMAXMIX": 4,
     "SYMPREC": 1e-5,
     "LWAVE": False,
     "LCHARG": False,
-    "LORBIT": None,
+    "LORBIT": 10,
     "LOPTICS": False,
     "LVTOT": False,
-    "LORBIT": 10,
     "GGA": "PE",
+    # Initial moments come from the single shared table; a zero start lets a
+    # magnetic system converge to a non-magnetic local minimum.
+    "MAGMOM": dict(MAGMOM_BY_ELEMENT),
 }
 DEFAULT_RELAX_INCAR: dict[str, Any] = {
-    "NSW": 80,
-    "EDIFFG": -0.05,
+    # EDIFFG is NOT overridden here: it would silently undo the tightened
+    # global tolerance.  The global block owns it.
 }
-DEFAULT_STATIC_INCAR: dict[str, Any] = {
-    "ENCUT": 520,
-    "PREC": "Accurate",
-    "EDIFF": 1e-6,
-    "LORBIT": 10,
+#: Second-pass overrides, applied on top of the first pass.  Both passes run
+#: the same ISIF/ENCUT/k-mesh; ISTART=1 lets the second read the WAVECAR the
+#: first wrote, which is why the pair costs barely more than one relaxation.
+DEFAULT_SECOND_RELAX_INCAR: dict[str, Any] = {
+    "ISTART": 1,
 }
 
 
@@ -192,67 +262,81 @@ def _template_snapshot(system: SqsSystem) -> TemplateSnapshot:
     return TemplateSnapshot(record=record, structure=structure)
 
 
+def _effective_relax_incars(
+    global_incar: Mapping[str, Any],
+    relax_incar: Mapping[str, Any],
+    second_relax_incar: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compose the effective INCARs the way ``SqsCalculationMaker`` stacks them.
+
+    ``global_incar`` first, then ``LWAVE`` plus the relax overrides, then
+    ``ISIF``; the second pass is the first pass plus its own overrides.  The
+    maker adds ``ISTART=1`` itself for the second pass, so a manifest that
+    carries only the second-pass overrides still resolves right.
+
+    ``ISIF`` is the frozen protocol **unless the caller set one explicitly**.
+    An unconditional assignment used to discard an explicit value, which meant
+    an overrides-only manifest that said ``ISIF=3`` silently ran at 8.  For
+    this module's own recipe that is unobservable -- ``DEFAULT_RELAX_INCAR`` is
+    empty, so the frozen value is what gets composed and the fingerprint is
+    unchanged -- but for a v3-era manifest it is the difference between
+    reproducing the archived protocol and not.
+
+    Kept as one function so ``_calculation_settings`` (which fingerprints the
+    recipe) and ``_resolve_execution_incar`` (which executes a manifest) cannot
+    drift apart: a fingerprint over a different INCAR than the one executed is
+    the exact failure mode this workflow exists to prevent.
+    """
+
+    relax = {
+        **global_incar,
+        "LWAVE": True,
+        **relax_incar,
+        "ISIF": relax_incar.get("ISIF", SQS_RELAX_ISIF),
+    }
+    second = {**relax, **second_relax_incar}
+    return relax, second
+
+
 def _calculation_settings() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
     global_incar = dict(DEFAULT_GLOBAL_INCAR)
     relax_incar = dict(DEFAULT_RELAX_INCAR)
-    static_incar = dict(DEFAULT_STATIC_INCAR)
-    effective_relax = {**global_incar, "LWAVE": True, **relax_incar, "ISIF": 3}
-    effective_static = {
-        **global_incar,
-        "ISTART": 0,
-        "ICHARG": 2,
-        "IBRION": -1,
-        "NSW": 0,
-        "ALGO": "Normal",
-        "NELM": 200,
-        "LWAVE": False,
-        "LCHARG": False,
-        "LAECHG": False,
-        **static_incar,
-    }
+    second_relax_incar = dict(DEFAULT_SECOND_RELAX_INCAR)
+    effective_relax, effective_second_relax = _effective_relax_incars(
+        global_incar, relax_incar, second_relax_incar
+    )
     payload = {
-        "workflow": "relax_then_static",
+        "workflow": "double_relax",
         "potcar_functional": SQS_POTCAR_FUNCTIONAL,
         "effective_relax_incar": effective_relax,
-        "effective_static_incar": effective_static,
+        "effective_second_relax_incar": effective_second_relax,
         "relax_reciprocal_density": SQS_RELAX_RECIPROCAL_DENSITY,
-        "static_reciprocal_density": SQS_STATIC_RECIPROCAL_DENSITY,
         "recipe_version": SQS_RECIPE_VERSION,
     }
-    return global_incar, relax_incar, static_incar, payload_checksum(payload)
+    return global_incar, relax_incar, second_relax_incar, payload_checksum(payload)
 
 
 def _calculation_provenance(settings_fingerprint: str) -> dict[str, Any]:
-    global_incar, relax_incar, static_incar, _ = _calculation_settings()
+    global_incar, relax_incar, second_relax_incar, _ = _calculation_settings()
+    effective_relax, effective_second_relax = _effective_relax_incars(
+        global_incar, relax_incar, second_relax_incar
+    )
     return {
         "settings_fingerprint": settings_fingerprint,
         "recipe_version": SQS_RECIPE_VERSION,
         "workflow": {
             "worker": "SqsMixingWorker",
-            "flow": "relax_then_static",
+            "flow": "double_relax",
             "relax_maker": "RelaxMaker",
-            "static_maker": "StaticMaker",
+            "second_relax_maker": "RelaxMaker",
         },
         "global_incar": global_incar,
-        "relax_incar": {**global_incar, "LWAVE": True, **relax_incar, "ISIF": 3},
-        "static_incar": {
-            **global_incar,
-            "ISTART": 0,
-            "ICHARG": 2,
-            "IBRION": -1,
-            "NSW": 0,
-            "ALGO": "Normal",
-            "NELM": 200,
-            "LWAVE": False,
-            "LCHARG": False,
-            "LAECHG": False,
-            **static_incar,
-        },
+        "relax_incar": effective_relax,
+        "second_relax_incar": effective_second_relax,
         "relax_incar_overrides": relax_incar,
-        "static_incar_overrides": static_incar,
+        "second_relax_incar_overrides": second_relax_incar,
         "kpoints": {
             "relax_reciprocal_density": SQS_RELAX_RECIPROCAL_DENSITY,
-            "static_reciprocal_density": SQS_STATIC_RECIPROCAL_DENSITY,
         },
         "vasp": {"command": SQS_VASP_COMMAND},
         "potcar": {"functional": SQS_POTCAR_FUNCTIONAL},
@@ -282,6 +366,95 @@ def _structure_for_spec(root: Path, spec) -> Structure:
     return Structure.from_file(path)
 
 
+def _resolve_execution_incar(
+    calculation: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Resolve the three INCAR blocks a manifest asks this recipe to execute.
+
+    ``relax_incar`` in a manifest is the **effective** block: ``main_sqs``
+    composes it once (``_effective_relax_incars``), the fingerprint is taken
+    over that composition, and ``SqsCalculationMaker`` stacks it again over
+    ``global_incar``.  Stacking twice is idempotent -- the same keys carry the
+    same values -- so the executed INCAR is exactly the fingerprinted one.
+
+    The ``*_overrides`` fields are *not* the execution input: in v4 they are
+    deltas whose composition already happened at manifest-generation time, and
+    in that recipe ``DEFAULT_RELAX_INCAR`` is empty, so treating them as the
+    relax block yields ``{}`` and the worker (correctly) refuses to invent a
+    relaxation protocol.  A manifest that carries only overrides -- a
+    hand-written or partially migrated v3-era file -- still resolves, by
+    composing them over the manifest/default ``global_incar``.
+
+    ``ISIF`` must come out of the resolved block.  The maker does not overwrite
+    it (its stack is ``global -> LWAVE -> relax_incar -> per-pass extras``), so
+    the value that runs is the value in the manifest.  For a manifest carrying
+    the current recipe version, that value must be ``SQS_RELAX_ISIF``; anything
+    else means the provenance and the execution protocol disagree.
+
+    Resolving a v3-or-earlier manifest succeeds, but executing it does not
+    reproduce what produced it: this module can only build ``Relax -> Relax``,
+    while those batches were generated for ``Relax -> Static``.  The CLI never
+    gets that far -- ``_assert_current_batch`` rejects an old recipe first --
+    so the tolerance here exists for a hand-assembled call, not for resuming an
+    archived batch.
+    """
+
+    calculation = dict(calculation or {})
+    global_incar = dict(calculation.get("global_incar") or {})
+    relax_incar = dict(calculation.get("relax_incar") or {})
+    second_relax_incar = dict(calculation.get("second_relax_incar") or {})
+    relax_overrides = dict(calculation.get("relax_incar_overrides") or {})
+    second_overrides = dict(calculation.get("second_relax_incar_overrides") or {})
+
+    fallback_global, fallback_relax, fallback_second, fallback_fp = _calculation_settings()
+
+    global_incar = global_incar or fallback_global
+    if not relax_incar:
+        # No effective block in the manifest, so anything we execute is partly
+        # this module's defaults.  That is only legitimate for this module's
+        # own recipe; substituting current defaults under an older recipe's
+        # fingerprint is exactly the silent mix-up the fingerprint gates.
+        fingerprint = calculation.get("settings_fingerprint")
+        if fingerprint and fingerprint != fallback_fp:
+            raise SqsOrchestrationError(
+                "Execution settings do not match the batch fingerprint; "
+                "regenerate with the intended settings or provide manifest provenance"
+            )
+        # A manifest with no second-pass overrides means "the recipe's second
+        # pass", not "identical to the first": the second pass must carry
+        # ISTART=1.  The maker writes ``{"ISTART": 1, **second_relax_incar}``,
+        # so a second block that inherits the global ISTART=0 would override
+        # the restart -- and that is a full SCF where a cheap restart was meant.
+        relax_incar, composed_second = _effective_relax_incars(
+            global_incar,
+            relax_overrides or fallback_relax,
+            second_overrides or fallback_second,
+        )
+        second_relax_incar = second_relax_incar or composed_second
+    if second_overrides:
+        # Composition is idempotent here too, and this covers a manifest that
+        # stored overrides without materialising the second-pass block.
+        second_relax_incar = {**(second_relax_incar or relax_incar), **second_overrides}
+    elif not second_relax_incar:
+        second_relax_incar = dict(fallback_second)
+
+    if "ISIF" not in relax_incar:
+        raise SqsOrchestrationError(
+            "Manifest relax_incar has no ISIF; the relaxation protocol is part "
+            "of the recipe and cannot be inherited silently -- regenerate the "
+            "batch with the current recipe or supply a complete manifest"
+        )
+    if (
+        calculation.get("recipe_version") == SQS_RECIPE_VERSION
+        and int(relax_incar["ISIF"]) != int(SQS_RELAX_ISIF)
+    ):
+        raise SqsOrchestrationError(
+            f"Manifest relax_incar ISIF={relax_incar['ISIF']} conflicts with the "
+            f"frozen protocol ISIF={SQS_RELAX_ISIF}; regenerate the batch"
+        )
+    return global_incar, relax_incar, second_relax_incar
+
+
 def _run_spec(
     root: Path,
     spec,
@@ -292,19 +465,7 @@ def _run_spec(
     from htvasp.workflows import SqsMixingWorker
 
     calculation = dict(calculation or {})
-    global_incar = dict(calculation.get("global_incar", {}))
-    relax_incar = dict(calculation.get("relax_incar_overrides", {}))
-    static_incar = dict(calculation.get("static_incar_overrides", {}))
-    if not global_incar or not relax_incar or not static_incar:
-        fallback_global, fallback_relax, fallback_static, fallback_fp = _calculation_settings()
-        global_incar = global_incar or fallback_global
-        relax_incar = relax_incar or fallback_relax
-        static_incar = static_incar or fallback_static
-        if calculation.get("settings_fingerprint") and calculation["settings_fingerprint"] != fallback_fp:
-            raise SqsOrchestrationError(
-                "Execution settings do not match the batch fingerprint; "
-                "regenerate with the intended settings or provide manifest provenance"
-            )
+    global_incar, relax_incar, second_relax_incar = _resolve_execution_incar(calculation)
     kpoints = dict(calculation.get("kpoints", {}))
     vasp_command = str(calculation.get("vasp", {}).get("command", SQS_VASP_COMMAND))
     potcar_functional = str(
@@ -319,12 +480,9 @@ def _run_spec(
         potcar_functional=potcar_functional,
         global_incar=global_incar,
         relax_incar=relax_incar,
-        static_incar=static_incar,
+        second_relax_incar=second_relax_incar,
         relax_reciprocal_density=kpoints.get(
             "relax_reciprocal_density", SQS_RELAX_RECIPROCAL_DENSITY
-        ),
-        static_reciprocal_density=kpoints.get(
-            "static_reciprocal_density", SQS_STATIC_RECIPROCAL_DENSITY
         ),
         calculation_spec=spec,
     )

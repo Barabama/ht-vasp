@@ -1,4 +1,4 @@
-"""Atomate2 Maker for one SQS Relax -> Static calculation."""
+"""Atomate2 Maker for one SQS double-relaxation calculation."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from atomate2.vasp.jobs.core import RelaxMaker, StaticMaker
-from atomate2.vasp.sets.core import RelaxSetGenerator, StaticSetGenerator
+from atomate2.vasp.flows.core import DoubleRelaxMaker
+from atomate2.vasp.jobs.core import RelaxMaker
+from atomate2.vasp.sets.core import RelaxSetGenerator
 from jobflow import Flow, Maker
 from pymatgen.core import Structure
 
@@ -16,68 +17,62 @@ from htvasp.sqs.jobs import make_static_observation
 
 @dataclass
 class SqsCalculationMaker(Maker):
-    """Build a ``RelaxMaker -> StaticMaker -> observation`` Flow."""
+    """Build a ``DoubleRelaxMaker -> observation`` Flow.
+
+    Two consecutive relaxations, then the observation.  Why two relaxations
+    rather than the ``Relax -> Static`` pair this used to build:
+
+    * The static stage carried ``IBRION=-1``/``NSW=0``, so its ``ISIF`` was
+      inert -- it was a single SCF at whatever geometry the relax had already
+      chosen.  It never improved that geometry, only re-evaluated its energy.
+    * What it did do was expose relax failures: v2 stopped on a force
+      criterion while still holding ~0.585 eV/A, and the ISIF=8 runs stopped
+      at ~3 kB residual pressure.  Neither is fixed by a second SCF; a second
+      relaxation pass from the first one's CONTCAR and WAVECAR is.
+    * Restarting the old static from the relax WAVECAR was ruled out on the
+      grounds that the relax changes "the lattice, cutoff and k-point mesh".
+      That is true of a variable-cutoff recipe, not this one: ``ENCUT`` is
+      fixed at 520 and the mesh is an explicit KPOINTS file.
+
+    Both passes therefore use the same ``ISIF``, ``ENCUT`` and k-mesh.
+    """
 
     name: str = "sqs calculation"
     run_vasp_kwargs: dict[str, Any] = field(default_factory=dict)
     potcar_functional: str = "PBE"
     global_incar: dict[str, Any] = field(default_factory=dict)
     relax_incar: dict[str, Any] = field(default_factory=dict)
-    static_incar: dict[str, Any] = field(default_factory=dict)
+    #: INCAR for the *second* pass only.  Empty by default.
+    second_relax_incar: dict[str, Any] = field(default_factory=dict)
     relax_reciprocal_density: int | None = None
-    static_reciprocal_density: int | None = None
+    #: Optional explicit mesh.  When supplied it takes precedence over the
+    #: reciprocal-density path so every endpoint and point in a controlled
+    #: comparison can share one fixed mesh.
+    relax_kpoints: Any | None = None
 
-    def __post_init__(self) -> None:
-        relax_kpoints = (
-            {"reciprocal_density": self.relax_reciprocal_density}
-            if self.relax_reciprocal_density is not None
-            else {}
-        )
-        static_kpoints = (
-            {"reciprocal_density": self.static_reciprocal_density}
-            if self.static_reciprocal_density is not None
-            else {}
-        )
-        self.relax_maker = RelaxMaker(
+    def _kpoints_settings(self) -> Any:
+        if self.relax_kpoints is not None:
+            return self.relax_kpoints
+        if self.relax_reciprocal_density is not None:
+            return {"reciprocal_density": self.relax_reciprocal_density}
+        return {}
+
+    def _relax_maker(self, extra_incar: dict[str, Any]) -> RelaxMaker:
+        return RelaxMaker(
             name="sqs relax",
             run_vasp_kwargs=self.run_vasp_kwargs,
             stop_children_kwargs={"handle_unsuccessful": False},
+            # Keep the WAVECAR and the relaxed structure: the second pass starts
+            # from both, which is what makes it cheap.
             copy_vasp_kwargs={"additional_vasp_files": ("WAVECAR",)},
             input_set_generator=RelaxSetGenerator(
                 user_potcar_functional=self.potcar_functional,
-                user_kpoints_settings=relax_kpoints,
+                user_kpoints_settings=self._kpoints_settings(),
                 user_incar_settings={
                     **self.global_incar,
                     "LWAVE": True,
                     **self.relax_incar,
-                    # SQS-mix uses a full cell relaxation in this milestone.
-                    "ISIF": 3,
-                },
-            ),
-        )
-        self.static_maker = StaticMaker(
-            name="sqs static",
-            run_vasp_kwargs=self.run_vasp_kwargs,
-            stop_children_kwargs={"handle_unsuccessful": False},
-            # Static deliberately starts a clean SCF.  Relax changes the
-            # lattice, cutoff and k-point mesh, so a Relax WAVECAR is not a
-            # reliable restart artifact for this stage.
-            copy_vasp_kwargs={},
-            input_set_generator=StaticSetGenerator(
-                user_potcar_functional=self.potcar_functional,
-                user_kpoints_settings=static_kpoints,
-                user_incar_settings={
-                    **self.global_incar,
-                    "ISTART": 0,
-                    "ICHARG": 2,
-                    "IBRION": -1,
-                    "NSW": 0,
-                    "ALGO": "Normal",
-                    "NELM": 200,
-                    "LWAVE": False,
-                    "LCHARG": False,
-                    "LAECHG": False,
-                    **self.static_incar,
+                    **extra_incar,
                 },
             ),
         )
@@ -107,24 +102,32 @@ class SqsCalculationMaker(Maker):
                 "calculation_id does not match calculation_spec.calculation_id"
             )
         resolved_id = calculation_id or spec_id or "sqs-calculation"
+        metadata = _spec_metadata(calculation_spec)
 
-        relax_job = self.relax_maker.make(structure, prev_dir=prev_dir)
-        static_job = self.static_maker.make(
-            relax_job.output.structure,
-            prev_dir=relax_job.output.dir_name,
-        )
+        # Same construction as htvasp/workflows/qha.py: the double-relax maker
+        # builds the flow of the two passes, starting pass 2 from pass 1's
+        # CONTCAR and WAVECAR (ISTART=1 below).
+        relax_flow = DoubleRelaxMaker(
+            name=self.name,
+            relax_maker1=self._relax_maker({}),
+            relax_maker2=self._relax_maker({"ISTART": 1, **self.second_relax_incar}),
+        ).make(structure, prev_dir=prev_dir)
+
         observation_job = make_static_observation(
-            static_job.output,
+            relax_flow.output,
             calculation_id=resolved_id,
-            batch_fingerprint=_spec_metadata(calculation_spec).get("batch_fingerprint"),
-            intent_key=_spec_metadata(calculation_spec).get("intent_key"),
+            batch_fingerprint=metadata.get("batch_fingerprint"),
+            intent_key=metadata.get("intent_key"),
         )
         observation_job.name = "sqs observation"
-        return Flow(
-            [relax_job, static_job, observation_job],
-            output=observation_job.output,
-            name=self.name,
-        )
+        # Append into the double-relax flow itself rather than wrapping its jobs
+        # in a new one: a Job carries a single ``host`` flow id, and re-parenting
+        # the two relax jobs raises "already belongs to another flow" (jobflow
+        # core/flow.py add()).  Extending the same flow keeps one host.
+        relax_flow.add_jobs(observation_job)
+        relax_flow.output = observation_job.output
+        relax_flow.name = self.name
+        return relax_flow
 
 
 def _calculation_id_from_spec(spec: Any | None) -> str | None:

@@ -95,8 +95,19 @@ class CalculationProvenance(BaseModel):
     workflow: dict[str, Any]
     global_incar: dict[str, Any] = Field(default_factory=dict)
     relax_incar: dict[str, Any]
-    static_incar: dict[str, Any]
+    #: Second relaxation pass.  ``main_sqs-v4`` replaced ``Relax -> Static``
+    #: with ``Relax -> Relax``: the static ran at ``NSW=0`` and could only
+    #: restate the geometry's energy, while a second relaxation is what
+    #: actually detects a pass that stopped on a force criterion.
+    #: Optional so a v3-and-earlier manifest -- which has no such block --
+    #: still collects.
+    second_relax_incar: dict[str, Any] = Field(default_factory=dict)
+    #: Present in every v3-and-earlier manifest and still required by readers
+    #: of those batches, so the name stays.  Optional, because v4 has no
+    #: static stage and would otherwise have to invent one.
+    static_incar: dict[str, Any] = Field(default_factory=dict)
     relax_incar_overrides: dict[str, Any] = Field(default_factory=dict)
+    second_relax_incar_overrides: dict[str, Any] = Field(default_factory=dict)
     static_incar_overrides: dict[str, Any] = Field(default_factory=dict)
     kpoints: dict[str, Any] = Field(default_factory=dict)
     vasp: dict[str, Any] = Field(default_factory=dict)
