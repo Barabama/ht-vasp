@@ -452,7 +452,11 @@ def analyze_dfpt_qha(
     # harmonic-applicability decision was made per volume by
     # ``classify_dfpt_stability``; this only carries the numbers forward.
     mesh_diagnostics = [
-        {"index": int(r["index"]), **(r.get("mesh_diagnostic") or {})}
+        {
+            **(r.get("mesh_diagnostic") or {}),
+            "index": int(r["index"]),
+            "volume_angstrom3": float(r["volume_angstrom3"]),
+        }
         for r in per_volume
     ]
 

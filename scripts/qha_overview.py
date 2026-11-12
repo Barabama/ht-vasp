@@ -74,23 +74,51 @@ def load_pool() -> dict[str, dict]:
     return pool
 
 
-def _mode_gap(payload: dict) -> int | None:
-    """max - min of the number of modes that actually entered the integral.
+def _mode_gap(payload: dict) -> dict | None:
+    """The mode accounting that decides whether a QHA argmin is legitimate.
 
-    This is the quantity that decides whether the volume argmin is comparing
-    like with like.  phonopy silently drops imaginary modes, so a volume with
-    more of them contributes fewer terms to its own free-energy sum.
+    phonopy silently drops non-positive frequencies when it integrates the
+    vibrational free energy, so every volume's ``F_vib`` is a sum over a
+    *different number of modes*.  ``argmin_V`` then compares truncated sums
+    from different function spaces.
+
+    Three numbers, because two conventions disagree and the difference is
+    real:
+
+    * ``sample_gap``   -- unweighted irreducible-q-point frequency samples,
+      ``n_modes - n_mesh_imaginary_modes``.  This is what the archived JSON
+      carries; it is a *sample* count, not phonopy's integrated-mode count.
+    * ``sample_frac``  -- ``sample_gap`` over the largest surviving sample
+      count.  Dividing by the full ``n_modes`` understates the gap: the
+      denominator shrinks as modes are dropped.
+    * `near_zero_risk` -- ``True`` when the archived counter and the thermal
+      integrator use different cutoffs (``f < -1e-4 THz`` for the stored
+      count vs ``f > 0`` for ``run_thermal_properties``), so frequencies in
+      between are omitted by the integral without being counted as imaginary
+      here.  ``scripts/p06_hf_ti_pretend_real.py`` recomputes the q-weighted
+      truth from the force constants; this JSON cannot.
     """
 
     diagnostics = payload.get("mesh_diagnostics") or []
     if not diagnostics:
         return None
-    integrated = [
+    surviving = [
         d.get("n_modes", 0) - d.get("n_mesh_imaginary_modes", 0)
         for d in diagnostics
         if "n_modes" in d
     ]
-    return max(integrated) - min(integrated) if integrated else None
+    if not surviving:
+        return None
+    gap = max(surviving) - min(surviving)
+    denominator = max(surviving) or 1
+    return {
+        "sample_gap": gap,
+        "sample_frac": gap / denominator,
+        "near_zero_risk": any(
+            (d.get("mesh_min_THz") is not None and d["mesh_min_THz"] < 0.0)
+            for d in diagnostics
+        ),
+    }
 
 
 def _worst_residual_mev(payload: dict) -> float | None:
@@ -129,6 +157,7 @@ def build_rows(pool: dict[str, dict]) -> list[dict]:
             )
             if a != b
         )
+        accounting = _mode_gap(payload) or {}
         rows.append(
             {
                 "endpoint": name,
@@ -139,7 +168,9 @@ def build_rows(pool: dict[str, dict]) -> list[dict]:
                 "n_imag_max": n_imag_max,
                 "n_modes": n_modes,
                 "imag_frac": (n_imag_max / n_modes) if n_modes else None,
-                "mode_gap": _mode_gap(payload),
+                "mode_gap": accounting.get("sample_gap"),
+                "mode_frac": accounting.get("sample_frac"),
+                "near_zero_risk": accounting.get("near_zero_risk"),
                 "v0_inside": payload.get("v0_inside_sampled_window"),
                 "volume_steps": volume_steps,
                 "worst_residual_mev": _worst_residual_mev(payload),
@@ -175,7 +206,9 @@ def write_panel(rows: list[dict]) -> Path:
         "| `applic` | `qha_applicability` | 只有 `harmonic_QHA_applicable` 是无条件可用 |",
         "| `imag` | 虚频数最大值（该端基最差的那个体积） | >0 即 phonopy 会静默跳过 |",
         "| `frac` | 虚频占全部模式的比例 | **>20% 说明丢了五分之一的声子** |",
-        "| `mode_gap` | 各体积「参与积分模式数」的 max−min | **这是 QHA argmin 合法性的关键**：>0 表示在不同函数空间里比大小 |",
+        "| `mode_gap` | 无权 q 点频率样本的「参与积分样本数」max−min | **QHA argmin 合法性的关键**：>0 表示在不同函数空间里比大小 |",
+        "| `mode_frac` | `mode_gap` / max(存活样本数) | 分母用**存活样本数**不是 `n_modes`；后者会低估 |",
+        "| `nz` | 归档虚频计数与热积分 cutoff 不一致的风险 | 归档用 `f < −1e-4`，热积分用 `f > 0`，中间区间的近零负频被漏计 |",
         "| `dVsteps` | V(T) 台阶数（0–1000 K） | 台阶多说明体积选择在跳 |",
         "| `BM3res` | BM3 拟合最大残差 meV/atom | 只有 `-vt.json` 存在时才有 |",
         "| `V0in` | EOS 极小值是否在采样窗内 | False 时 V0 是扫描边界的伪影 |",
@@ -190,23 +223,27 @@ def write_panel(rows: list[dict]) -> Path:
         if counts.get(key):
             lines.append(f"- `{key}`：**{counts[key]}**")
     gapped = [r for r in rows if (r.get("mode_gap") or 0) > 0]
+    above5 = [r for r in rows if (r.get("mode_frac") or 0) > 0.05]
     big = [r for r in rows if (r.get("imag_frac") or 0) > 0.20]
     outside = [r for r in rows if r.get("v0_inside") is False]
     lines += [
         f"- 有模式数跨体积差（`mode_gap > 0`）：**{len(gapped)}**",
+        f"- `mode_frac > 5%`（建议门）：**{len(above5)}**",
         f"- 虚频占比 >20%：**{len(big)}**",
         f"- `V0` 在采样窗外：**{len(outside)}**",
         "",
         "## 逐端基",
         "",
-        "| endpoint | applic | imag | frac | mode_gap | dVsteps | BM3res | V0in |",
-        "|---|---|---:|---:|---:|---:|---:|---|",
+        "| endpoint | applic | imag | frac | mode_gap | mode_frac | nz | dVsteps | BM3res | V0in |",
+        "|---|---|---:|---:|---:|---:|---|---:|---:|---|",
     ]
     for r in rows:
         lines.append(
             f"| {r['endpoint']} | {r['applicability']} "
             f"| {fmt(r.get('n_imag_max'))} | {fmt(r.get('imag_frac'), '.1%')} "
-            f"| {fmt(r.get('mode_gap'))} | {fmt(r.get('volume_steps'))} "
+            f"| {fmt(r.get('mode_gap'))} | {fmt(r.get('mode_frac'), '.1%')} "
+            f"| {'!' if r.get('near_zero_risk') else ''} "
+            f"| {fmt(r.get('volume_steps'))} "
             f"| {fmt(r.get('worst_residual_mev'), '.2f')} "
             f"| {fmt(r.get('v0_inside'))} |"
         )

@@ -232,6 +232,9 @@ def test_analysis_does_not_fail_on_a_mesh_artifact():
     assert result.output["ok"] is True
     assert result.stop_children is False
     assert [d["mesh_min_THz"] for d in result.output["mesh_diagnostics"]][2] == pytest.approx(-0.024)
+    assert [d["volume_angstrom3"] for d in result.output["mesh_diagnostics"]] == pytest.approx(
+        [30.0, 31.0, 32.0, 33.0, 34.0]
+    )
 
 
 def test_analysis_fails_closed_on_too_few_volumes():

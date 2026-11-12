@@ -3,15 +3,19 @@
 
 Question
 --------
-The archived DFPT-QHA analysis skips imaginary modes when it integrates the
-vibrational free energy.  At the equilibrium volume (39.4064 A^3) that discards
-80 of 336 mesh modes (256 integrated); at 43.0604 A^3 only 2 (334 integrated).
+The archived DFPT-QHA analysis skips non-positive frequencies when it integrates
+the vibrational free energy.  At the equilibrium volume (39.4064 A^3), phonopy's
+12x12x12 mesh has 2,416 of 10,368 q-weighted modes omitted, leaving 7,952
+integrated; at 43.0604 A^3, 48 are omitted and 10,320 integrated.  The separate
+80/336 and 2/336 figures are unweighted counts over irreducible-q-point samples.
 The archived dF_vib(1000 K) between those two volumes is -143.49 meV/atom, and
 that number is what makes 43.0604 A^3 the high-temperature argmin.
 
 Two labels that are easy to swap, and are kept straight by volume rather than
-by directory name: the "78 imaginary / 258 integrated" pair quoted in earlier
-notes belongs to V = 38.2360 A^3, not to the equilibrium cell; and the store's
+by directory name: the "78 negative samples / 258 positive samples" pair
+quoted in earlier notes belongs to V = 38.2360 A^3, not to the equilibrium cell;
+these are unweighted irreducible-q-point counts, not integrated-mode counts.
+The store's
 ``index`` is the spawn order, so index 0 is the equilibrium volume while
 index 3 is the fourth volume on the ascending scan.
 
@@ -21,8 +25,8 @@ volume?
 
 ``pretend_real=True`` is phonopy's standard switch for this.  It is a
 **diagnostic**, not a production setting: substituting |omega| is not a
-physical treatment of an unstable mode, it only removes the bookkeeping
-asymmetry between "78 modes integrated" and "334 modes integrated".
+physical treatment of an unstable mode; it removes the unequal omission of
+2,416 versus 48 q-weighted modes under the zero-frequency cutoff.
 
 Construction rules
 ------------------
@@ -173,25 +177,68 @@ def thermal_properties(phonon, pretend_real: bool) -> dict:
         "entropy_J_per_mol_K": curve[2].tolist(),
         "heat_capacity_J_per_mol_K": curve[3].tolist(),
         "zero_point_energy_kJ_per_mol": float(thermal.zero_point_energy),
+        "number_of_modes": int(thermal.number_of_modes),
+        "number_of_integrated_modes": int(thermal.number_of_integrated_modes),
     }
 
 
-def mode_free_energy_eV(frequencies_THz: np.ndarray, temperature_K: float) -> np.ndarray:
-    """Per-mode harmonic Helmholtz free energy in eV, with ``|omega|``.
+def mode_free_energy_eV(
+    frequencies_THz: np.ndarray,
+    temperature_K: float,
+    *,
+    absolute: bool = True,
+) -> np.ndarray:
+    """Per-mode harmonic Helmholtz free energy in eV.
 
     Same expression phonopy uses (``mode_F``): ``0.5 h nu + kT ln(1-exp(-h nu/kT))``.
     Written out here only so the sensitivity band can reweight modes without
     re-running phonopy; the numbers are checked against the phonopy curve below.
+    ``absolute=True`` reproduces ``pretend_real``. ``absolute=False`` requires
+    strictly positive frequencies and is used for the archived zero-cutoff sum.
     """
 
     import phonopy.units as units
 
-    energy = np.abs(frequencies_THz) * units.THzToEv
+    frequencies = np.asarray(frequencies_THz, dtype=float)
+    if not absolute and np.any(frequencies <= 0.0):
+        raise ValueError("non-absolute harmonic free energy needs positive frequencies")
+    energy = (np.abs(frequencies) if absolute else frequencies) * units.THzToEv
     zpe = 0.5 * energy
     if temperature_K <= 0:
         return zpe
     kt = units.Kb * temperature_K
-    return zpe + kt * np.log(1.0 - np.exp(-energy / kt))
+    return zpe + kt * np.log(-np.expm1(-energy / kt))
+
+
+def weighted_mode_counts(
+    frequencies_THz: np.ndarray, qpoint_weights: np.ndarray
+) -> dict[str, float]:
+    """Return phonopy-style total and cutoff-integrated mode counts.
+
+    The production thermal-properties path uses a zero-frequency cutoff and
+    multiplies each irreducible q-point by its mesh multiplicity. This differs
+    from the unweighted ``frequencies.size`` diagnostic count.
+    """
+    frequencies = np.asarray(frequencies_THz, dtype=float)
+    weights = np.asarray(qpoint_weights, dtype=float)
+    if frequencies.ndim != 2 or weights.ndim != 1:
+        raise ValueError("frequencies must be (n_qpoints, n_bands), weights 1-D")
+    if frequencies.shape[0] != weights.size:
+        raise ValueError("q-point weights must match the frequency q-point axis")
+    if not np.isfinite(frequencies).all() or not np.isfinite(weights).all():
+        raise ValueError("frequencies and q-point weights must be finite")
+    if np.any(weights < 0):
+        raise ValueError("q-point weights must be non-negative")
+
+    total = float(weights.sum() * frequencies.shape[1])
+    integrated = float(
+        (weights * (frequencies > 0.0).sum(axis=1)).sum()
+    )
+    return {
+        "total": total,
+        "integrated": integrated,
+        "omitted_at_zero_cutoff": total - integrated,
+    }
 
 
 def anharmonic_band(
@@ -200,31 +247,27 @@ def anharmonic_band(
     n_atoms_cell: int,
     index: int,
 ) -> dict:
-    """Bracket what replacing the imaginary branch would cost.
+    """Compare two conditional mode-sum conventions.
 
     Neither endpoint is physics: the archived curve silently deletes those
     modes, and ``pretend_real`` puts them back at ``|omega|``.  A real
-    anharmonic treatment would push each soft mode *up* to a stable frequency,
-    so it lands between them.  The two bounds here are the honest extremes:
+    anharmonic treatment requires a finite-temperature treatment of the
+    unstable branch. The two rows here are diagnostic conventions:
 
-    * ``drop`` -- the archived criterion (modes below the soft tolerance gone);
+    * ``drop`` -- the archived zero-frequency cutoff (all ``f <= 0`` omitted);
     * ``abs``  -- every mode at ``|omega|`` (phonopy's ``pretend_real``).
-
-    A conclusion that holds under both is not sensitive to the choice, which is
-    the strongest statement this diagnostic can make on its own.
     """
 
     out = {}
-    for label, transform in (
-        ("drop", lambda f: np.where(f > SOFT_TOL_THz, f, np.nan)),
-        ("abs", np.abs),
-    ):
+    for label in ("drop", "abs"):
         per_t = []
         for t in TEMPERATURES:
-            values = mode_free_energy_eV(transform(mesh_frequencies), t)
-            if label == "drop":
-                values = np.where(np.isnan(values), 0.0, values.astype(float))
-            weighted = (values * mesh_weights[:, None]).sum() / mesh_weights.sum()
+            transformed = mesh_frequencies if label == "drop" else np.abs(mesh_frequencies)
+            mask = transformed > 0.0  # phonopy also omits exact zero in abs mode
+            frequencies = transformed[mask]
+            weights = np.broadcast_to(mesh_weights[:, None], mesh_frequencies.shape)[mask]
+            values = mode_free_energy_eV(frequencies, t, absolute=False)
+            weighted = (values * weights).sum() / mesh_weights.sum()
             per_t.append(float(weighted / n_atoms_cell * 1000.0))
         out[label] = per_t
     return out
@@ -234,11 +277,9 @@ def mesh_soft_spectra(per_volume: list[dict]) -> list[dict]:
     """The spectrum at each volume's softest mesh q point.
 
     The stability verdict is made on supercell-commensurate q points, which are
-    half-integer and therefore NOT on the 12x12x12 mesh.  So the mesh cannot
-    show the exact soft mode; what it can show is the locally softest point it
-    samples, which is the spectrum an anharmonic stabilization would have to
-    land in.  Reporting it makes the sweep threshold interpretable: a mode
-    stabilized above the neighbouring real branches is not a plausible outcome.
+    half-integer and therefore NOT on the 12x12x12 mesh. The mesh spectrum is
+    reported only as local diagnostic context; it does not bound the
+    finite-temperature renormalized frequency.
     """
 
     out = []
@@ -267,14 +308,10 @@ def replacement_sweep(per_volume: list[dict], n_atoms_cell: int) -> dict:
     """What vol5 needs from the imaginary branch to keep the high-T minimum.
 
     ``pretend_real`` fixes one arbitrary choice (replace omega by |omega|).
-    This sweep replaces every mode below the soft tolerance by a single
-    trial frequency and asks where the argmin sits.  It turns the binary
-    "flip or not" into a threshold: a stabilization frequency above which the
-    archived volume choice is recovered.
-
-    The threshold is only meaningful against the scale of the *real* modes --
-    a mode would have to be stabilized above most of them for the conclusion
-    to change.
+    This sweep replaces every strictly negative mesh frequency by a single
+    positive trial frequency and asks where the conditional grid minimum sits.
+    The crossing is a property of this replacement model, not a bound on a
+    physical anharmonic frequency.
     """
 
     mesh = {}
@@ -284,9 +321,11 @@ def replacement_sweep(per_volume: list[dict], n_atoms_cell: int) -> dict:
     def vibrational(index: int, nu: float, temperature: float = 1000.0) -> float:
         frequencies = mesh[index]["frequencies"]
         weights = mesh[index]["weights"]
-        replaced = np.where(frequencies < SOFT_TOL_THz, nu, frequencies)
-        values = mode_free_energy_eV(replaced, temperature)
-        per_primitive = (values * weights[:, None]).sum() / weights.sum()
+        replaced = np.where(frequencies < 0.0, nu, frequencies)
+        positive = replaced > 0.0
+        values = mode_free_energy_eV(replaced[positive], temperature, absolute=False)
+        selected_weights = np.broadcast_to(weights[:, None], replaced.shape)[positive]
+        per_primitive = (values * selected_weights).sum() / weights.sum()
         return float(per_primitive / n_atoms_cell * 1000.0)
 
     static_mev = {
@@ -339,7 +378,7 @@ def replacement_sweep(per_volume: list[dict], n_atoms_cell: int) -> dict:
 
     real_frequencies = np.concatenate(
         [
-            mesh[r["index"]]["frequencies"][mesh[r["index"]]["frequencies"] > SOFT_TOL_THz]
+            mesh[r["index"]]["frequencies"][mesh[r["index"]]["frequencies"] > 0.0]
             for r in per_volume
         ]
     )
@@ -436,6 +475,23 @@ def run_endpoint() -> dict:
 
         skip = thermal_properties(phonon, pretend_real=False)
         pretend = thermal_properties(phonon, pretend_real=True)
+        # phonopy's production cutoff is zero: frequencies <= 0 are omitted,
+        # with irreducible q-points multiplied by their mesh weights.  This is
+        # distinct from the unweighted diagnostic sample count above and from
+        # n_imaginary_weighted, which uses the project's -0.01 THz soft-mode
+        # reporting tolerance.
+        if int(weighted_modes) != skip["number_of_modes"]:
+            raise SystemExit(
+                f"volume {record['volume_angstrom3']}: mesh-weight total "
+                "does not match phonopy ThermalProperties.number_of_modes"
+            )
+        weighted_counts = weighted_mode_counts(frequencies, weights)
+        weighted_integrated_modes = int(weighted_counts["integrated"])
+        if weighted_integrated_modes != skip["number_of_integrated_modes"]:
+            raise SystemExit(
+                f"volume {record['volume_angstrom3']}: q-weighted positive-mode "
+                "count does not match phonopy ThermalProperties.number_of_integrated_modes"
+            )
 
         # Sanity: the hand-written mode sum must match phonopy's thermal curve,
         # otherwise the sensitivity band below would be arithmetic on its own.
@@ -492,6 +548,9 @@ def run_endpoint() -> dict:
                 "n_imaginary_raw": n_imag_raw,
                 "n_modes_weighted": weighted_modes,
                 "n_imaginary_weighted": weighted_imag,
+                "n_modes_integrated_weighted": weighted_integrated_modes,
+                "n_modes_omitted_weighted": int(weighted_modes)
+                - weighted_integrated_modes,
                 "min_frequency_THz": float(frequencies.min()),
                 "stability_status": report["status"],
                 "stability_reason": report["reason"],
@@ -524,40 +583,10 @@ def run_endpoint() -> dict:
     static = np.array([r["static_energy_eV"] for r in per_volume], dtype=float)
 
     def gibbs_table(key: str) -> dict:
-        # ``static`` is eV per CELL, so the vibrational term must be per cell
-        # too.  Dividing by n_atoms_cell here as well was a factor-of-2 error
-        # that silently changed the argmin schedule; the per-atom conversion
-        # happens once, in the reported deltas.
-        if key in ("drop", "abs"):
-            free = np.array(
-                [
-                    [x / 1000.0 * n_atoms_cell for x in r["anharmonic_band_meV_per_atom"][key]]
-                    for r in per_volume
-                ],
-                dtype=float,
-            )
-        else:
-            free = np.array(
-                [
-                    [x / EV_PER_ATOM_TO_KJ_PER_MOL for x in r[key]["free_energy_kJ_per_mol"]]
-                    for r in per_volume
-                ],
-                dtype=float,
-            )
-        total = static[:, None] + free
-        argmin = total.argmin(axis=0)
-        return {
-            "argmin_volume_angstrom3": [float(volumes[i]) for i in argmin],
-            "argmin_rank": [int(i) for i in argmin],
-            "gibbs_eV_per_cell": [float(total[i, j]) for j, i in enumerate(argmin)],
-            "delta_gibbs_meV_per_atom": [
-                [
-                    float((total[i, j] - total[argmin[j], j]) * 1000.0 / n_atoms_cell)
-                    for i in range(len(volumes))
-                ]
-                for j in range(len(TEMPERATURES))
-            ],
-        }
+        # Convert meV/atom to eV/cell exactly once inside the table helper.
+        field = "anharmonic_band_meV_per_atom" if key in ("drop", "abs") else "free_energy_meV_per_atom"
+        free = np.array([r[field][key] for r in per_volume], dtype=float)
+        return gibbs_argmin_table(volumes, static, free, n_atoms_cell)
 
     ranked = {r["volume_rank"]: r for r in per_volume}
     vol3 = ranked[3]
@@ -594,7 +623,8 @@ def run_endpoint() -> dict:
                 vol5["anharmonic_band_meV_per_atom"]["drop"][-1] - vol3["anharmonic_band_meV_per_atom"]["drop"][-1],
                 vol5["anharmonic_band_meV_per_atom"]["abs"][-1] - vol3["anharmonic_band_meV_per_atom"]["abs"][-1],
             ],
-            "note": "drop = archived criterion; abs = pretend_real; the true anharmonic value lies above 'abs'",
+            "is_physical_bound": False,
+            "note": "drop = archived zero-frequency cutoff; abs = pretend_real; neither bounds the true anharmonic free energy",
         },
         "shift_from_pretend_real": {
             "vol3_meV_per_atom": val(vol3, "pretend_real") - val(vol3, "skip"),
@@ -722,6 +752,34 @@ def fmt(x: float, nd: int = 2) -> str:
     return f"{x:.{nd}f}"
 
 
+def gibbs_argmin_table(
+    volumes: np.ndarray,
+    static_energies_eV: np.ndarray,
+    free_energies_meV_per_atom: np.ndarray,
+    n_atoms_cell: int,
+) -> dict:
+    """Build a conditional G(V,T) table from per-cell and per-atom terms."""
+    volumes = np.asarray(volumes, dtype=float)
+    static = np.asarray(static_energies_eV, dtype=float)
+    free = np.asarray(free_energies_meV_per_atom, dtype=float) * n_atoms_cell
+    if n_atoms_cell <= 0 or free.ndim != 2 or free.shape[0] != volumes.size or static.shape != volumes.shape:
+        raise ValueError("volume, static, and free-energy dimensions do not match")
+    total = static[:, None] + free / 1000.0
+    argmin = total.argmin(axis=0)
+    return {
+        "argmin_volume_angstrom3": [float(volumes[i]) for i in argmin],
+        "argmin_rank": [int(i) for i in argmin],
+        "gibbs_eV_per_cell": [float(total[i, j]) for j, i in enumerate(argmin)],
+        "delta_gibbs_meV_per_atom": [
+            [
+                float((total[i, j] - total[argmin[j], j]) * 1000.0 / n_atoms_cell)
+                for i in range(len(volumes))
+            ]
+            for j in range(free.shape[1])
+        ],
+    }
+
+
 def write_markdown(result: dict) -> str:
     cmp_ = result["comparison"]
     lines = []
@@ -730,23 +788,25 @@ def write_markdown(result: dict) -> str:
         f"Source: `{result['store']}`, mesh {result['mesh']}, "
         f"{len(result['temperatures'])} temperatures 0-1000 K.\n"
     )
+    lines.append("Diagnostic conventions only; these are not bounds on physical anharmonic free energy.\n")
     lines.append("## Per-volume mode budget\n")
     lines.append(
-        "| rank | index | V (A^3) | n_imag raw | n_imag weighted | min freq (THz) | ZPE skip | ZPE \\|w\\| | status |"
+        "| rank | index | V (A^3) | soft samples (<−0.01 THz) / raw total | q-weight omitted / total (cutoff=0 THz) | q-weight integrated | soft samples weighted (<−0.01 THz) | min freq (THz) | status |"
     )
     lines.append("|---|---|---|---|---|---|---|---|---|")
     for record in result["volumes"]:
         lines.append(
-            "| {rank} | {idx} | {vol} | {ni}/{nm} | {wi:.1f} | {mn} | {z0} | {z1} | {st} |".format(
+            "| {rank} | {idx} | {vol} | {ni}/{nm} | {omitted}/{total} | {integrated} | {wi:.1f} | {mn} | {st} |".format(
                 rank=record["volume_rank"],
                 idx=record["index"],
                 vol=fmt(record["volume_angstrom3"], 4),
                 ni=record["n_imaginary_raw"],
                 nm=record["n_modes_raw"],
+                omitted=record["n_modes_omitted_weighted"],
+                total=int(record["n_modes_weighted"]),
+                integrated=record["n_modes_integrated_weighted"],
                 wi=record["n_imaginary_weighted"],
                 mn=fmt(record["min_frequency_THz"], 3),
-                z0=fmt(record["skip"]["zero_point_energy_kJ_per_mol"], 4),
-                z1=fmt(record["pretend_real"]["zero_point_energy_kJ_per_mol"], 4),
                 st=record["stability_status"],
             )
         )
@@ -793,7 +853,7 @@ def write_markdown(result: dict) -> str:
     sweep = result["replacement_sweep"]
     lines.append("## What would vol5 need? (replacement-frequency sweep)\n")
     lines.append(
-        "Every mode below the soft tolerance replaced by one trial frequency, "
+        "Every strictly negative frequency replaced by one trial frequency, "
         "then G(1000 K) recomputed. Values are meV/atom above the argmin.\n"
     )
     lines.append("| replacement (THz) | vol3 (39.41) | vol4 (40.60) | vol5 (43.06) | argmin |")
@@ -819,8 +879,8 @@ def write_markdown(result: dict) -> str:
     lines.append(
         "The stability verdict uses half-integer commensurate q points, which "
         "are not on the 12x12x12 mesh; this is the locally softest point the "
-        "mesh does sample. The neighbouring real branches set the scale a "
-        "stabilized soft mode would have to land in.\n"
+        "mesh does sample. The neighbouring branches provide context, not bounds "
+        "on renormalized soft-mode frequencies.\n"
     )
     lines.append("| V (A^3) | q | min (THz) | full spectrum at q (THz) |")
     lines.append("|---|---|---|---|")

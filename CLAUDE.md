@@ -79,7 +79,7 @@ docs/         专题文档（TB2J新池执行状态、DFPT-QHA模块使用指南
 |---|---|---|
 | 配方机制 | `htvasp/tb2j/recipe.py` | `WindowRecipe` + 三个 policy（`archived` / `outer` / `d_manifold`）。**不含任何端基名**；新证据应扩展参数，不要加 if 分支 |
 | 质量门 | `htvasp/tb2j/gates.py` | Gate1 disentangle 收敛、Gate2 每原子 `ORBITALS_PER_ATOM=9` 个 Wannier、Gate3 矩与 VASP 比对、Gate4 `symmetry_gate`（对称等价位点矩必须相等） |
-| MAGMOM 来源 | `htvasp/tb2j/magmom_source.py` | `resolve_initial_moments()` 与 `assert_single_magmom_source()`；元素字典与按位列表**互斥** |
+| MAGMOM 来源 | `htvasp/tb2j/magmom_source.py` | `resolve_initial_moments()`；helper 的双源断言当前不可达，真实防护在调用点 |
 | 端基声明 | `data/endpoints/<name>/tb2j-recipe.json` | 数据，不写进代码；`main_w90.py` 只读 |
 | 离线审计 | `scripts/w90/tb2j_basis_audit.py` | 不跑 VASP 即可回答：基组是否过门、对称性是否被破坏、Wannier 归属权重 |
 
@@ -88,7 +88,9 @@ docs/         专题文档（TB2J新池执行状态、DFPT-QHA模块使用指南
 1. **不要在 `main_w90.py` 里硬编码端基名**。`TB2J_ENDPOINTS` 由 `load_recipes()` 从 json 汇总得到；
    加端基 = 加一个 json，不是改代码。`RECIPE_SCHEMA="htvasp-tb2j-recipe/v1"` 不匹配会直接抛错。
 2. **MAGMOM 两条路径互斥**：`GLOBAL_INCAR["MAGMOM"]` 用元素字典，`moments=` 用按位列表；
-   同时出现时 pymatgen 会优先字典、**静默**丢掉按位列表（AFM 会变成 FM 起点）。`assert_single_magmom_source()` 是为此设的守卫。
+   同时出现时 pymatgen 会优先字典、**静默**丢掉按位列表（AFM 会变成 FM 起点）。注意
+   `assert_single_magmom_source(incar)` 只检查一个 `MAGMOM` 值，内部要求同一值既为 dict 又为 list，
+   该分支结构上不可达；当前有效保护是 DFPT-QHA 的早退及 TB2J 的 `pop("MAGMOM")`。
 3. **归档 W90 的 `initial_moments` 按源 OUTCAR 的 POTCAR 物种顺序写**，而 `relaxed_structure()` 的顺序可能来自另一次运行。
    `per_site_moments()` 会读源顺序并比对，不匹配就抛错——**不要改成"猜一个置换"**，那正是它要防的错（会把 3.0 μB 放到非磁性元素上）。
 4. **W90 SCF 必须 NCORE=1 / KPAR=1**，`NPAR = NTASKS`，且 `--ntasks` 必须与 `SlurmConfig.ntasks` 一致；
@@ -153,7 +155,8 @@ docs/         专题文档（TB2J新池执行状态、DFPT-QHA模块使用指南
 
 **4. `MAGMOM` 的 `0.0` 会被 pymatgen 当 falsy 丢弃。**
 `{"Hf":0.0,"Ti":3.0}` + site `[1,1]` → `[1.0,3.0]`，**请求的非磁起点静默丢失**。
-这正是要测"磁态是否存在"时最需要的那条分支。必须经 `assert_single_magmom_source()`。
+这正是要测"磁态是否存在"时最需要的那条分支。按位点和元素字典来源必须在调用点显式互斥；
+当前 `assert_single_magmom_source()` 不能作为该约束已被验证的证据。
 
 ## 纪律
 
