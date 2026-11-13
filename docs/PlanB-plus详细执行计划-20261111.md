@@ -1,8 +1,11 @@
 # Plan B+：名义磁性 baseline 详细执行计划
 
-**版本**：2026-11-11
+**版本**：2026-11-12
 **工作线位置**：`L2 / L3 / L4 / L6` 跨线交付；受 `WORK_LINES.md` §0.1 的 Plan B+ 定义约束。
 **性质**：执行计划与准入契约，不是新计算结果；本文件不自动批准 VASP/Slurm 作业。
+**当前状态**：B0 科学/契约决策已于 2026-11-12 冻结；B0.1 canonical phase 与 dual-reference
+默认路径迁移已完成并通过零机时测试。下一零机时任务是 B1 artifact/admission ledger；B0/B0.1
+完成不代表 B1–B6 已完成。
 
 ## 0. 一句话定义
 
@@ -15,6 +18,7 @@ Plan B+ 的目标不是证明完整磁性热力学已经解决，而是交付一
   → 不伪造 TC/TN/BMAGN
   → ESPEI/TDB 只拟合 scoped、通过契约的子集
   → conditional_metastable / blocked 保留在隔离清单
+  → FCC_L12-Al-Zr-Ti 九端基最小闭合切片
 ```
 
 它可以支撑方法开发、基线相图和后续 Plan A 回迁，但不能被称为“完整 7 元素最终磁性 TDB”。
@@ -34,9 +38,9 @@ Plan B+ 的目标不是证明完整磁性热力学已经解决，而是交付一
 
 Plan B+ 的初始 scoped profile 可以不包含 Cr：可以暂不纳入 Cr 的 DFT-SER，以及依赖该
 Cr-SER/Cr 端点参考的相关 DFPT 端基和 SQS 混合项。这里是交付范围裁剪，不是把 Cr 从全局
-研究元素池删除。`unary50` 中 Cr 的 SGTE-SER/GHSER function 是否保留，由 B0 的 scope/profile
-agent 根据目标相、参考态闭合性和 unary50 语义决定；必须在 profile registry 和 provenance 中明确记录，
-不能同时无说明地混用 DFT-Cr-SER 与 unary50-Cr-SER。
+研究元素池删除。B0 初始 profile 已冻结为不保留 Cr 的 `GHSERCR`/`GBCCCR`/`GFCCCR`
+等函数和相关参数；未来重入 Cr 时必须显式选择 SGTE-SER 或 DFT-SER，并在 profile registry 和
+provenance 中记录，不能同时无说明地混用两套 Cr SER。
 
 ### 1.2 Plan B+ 暂不承诺的对象
 
@@ -178,7 +182,7 @@ calphad_finite_temperature_magnetic_term = disabled
 
 ### B1：全池 artifact 和 QHA 准入审计（零 VASP）
 
-**目标**：把“80/84 有结果”转换成可消费状态。
+**目标**：把“80/84 有结果”转换成可消费状态。**（2026-11-13 更新：池已 84/84，见 `DFPT-QHA池完成-20261113.md`）**
 
 审计字段：
 
@@ -279,7 +283,9 @@ Plan B+ 的生产 harmonic QHA 硬门是：
 3. Cr 二元必须通过 B3 的 reference-match gate 后，才能进入 nominal H_mix；
 4. 若 Cr 无法闭合，保留为 conditional SQS evidence，不静默从元素池删除。
 
-15 个非 Cr 二元只是优先级集合，不自动构成可发布的 6 元素 BCC TDB；必须由 `phase-registry-v1.yaml` 声明元素集合、phase、sublattice、完整端基矩阵、unary/SER 参考和 SQS 覆盖后，才能成为闭合 scoped profile。
+15 个非 Cr 二元只是优先级集合，不自动构成可发布的 6 元素 BCC TDB；必须由
+`phase-registry-v2.yaml` 声明元素集合、phase、sublattice、完整端基矩阵、unary/SER 参考和 SQS
+覆盖后，才能成为闭合 scoped profile。旧 `phase-registry-v1.yaml` 只保留为历史迁移证据。
 
 混合焓准入：
 
@@ -295,7 +301,7 @@ H_mix = H_SQS(nominal branch) − Σ x_i H_endpoint(matching nominal branch)
 
 - 元素集合；
 - phase/structure role；
-- `phase-registry-v1.yaml` 中的完整端基矩阵；
+- `phase-registry-v2.yaml` 中的完整端基矩阵；
 - unary/SER 参考和 SQS 覆盖；
 - endpoint set completeness；
 - temperature domain；
@@ -337,7 +343,7 @@ Plan B+ 的 TDB 如果不完整，文件名和 metadata 必须写明 `baseline`/
 | B+2 | QHA 模式是否可比 | 同 primitive/mesh/weight；所有生产体积 `number_of_integrated_modes == number_of_modes` | conditional 或 blocked |
 | B+3 | 磁态是否可解释 | branch label、初末磁矩、参考态匹配 | `magnetic_reference_unresolved` |
 | B+4 | SQS 能否形成 H_mix | endpoint/SQS 同一名义磁态协议 | 不生成 RK 参数 |
-| B+5 | 拟合是否只消费合格输入 | `phase-registry-v1.yaml` 闭合、scope 端基集完整、residual 可接受 | 不输出 `fit_eligible` |
+| B+5 | 拟合是否只消费合格输入 | `phase-registry-v2.yaml` 闭合、scope 端基集完整、residual 可接受 | 不输出 `fit_eligible` |
 | B+6 | TDB 是否真的激活 | phase/type/units/pycalphad round-trip 通过，且磁性项按 Plan B+ 明确关闭 | 不输出 `tdb_validated` |
 
 任何 Gate 失败都不能靠上游 `production_ready` 覆盖。
@@ -348,7 +354,7 @@ Plan B+ 的 TDB 如果不完整，文件名和 metadata 必须写明 `baseline`/
 
 先完成 B0–B2，再决定是否提交任何新的 VASP：
 
-- 现有 80/84 QHA artifact 审计；
+- 现有 QHA artifact 审计（**2026-11-13 已 84/84**）；
 - 磁态账本；
 - endpoint/SQS 参考匹配表；
 - Plan B+ scope registry；
@@ -387,13 +393,20 @@ Plan B+ 的成功标准不是“所有端基都被塞进一个 TDB”，而是�
 > 能交付一个范围透明、可复现、不会把未解决磁性和软模问题伪装成已解决的 baseline，
 > 并且所有 conditional 数据都能原路回迁到 Plan A。
 
-## 8. 需要主管拍板
+## 8. 已冻结决策与工程任务
 
-1. Plan B+ 的 baseline 是否允许只对 scoped phase/element subset 输出，而不宣称完整 7 元素 TDB？
-2. Cr 是否保留在元素池但默认隔离，还是只在通过 B3 reference-match 后进入拟合？本计划建议前者。
-3. 是否同意 Plan B+ 默认不输出单值 `TC/TN/BMAGN`，除非 TB2J Gate 和 provenance 都通过？本计划建议同意。
-4. Plan B+ 的默认温度域是否先限制在已验证 QHA 域（当前 0–1000 K），1000 K 以上另做外推实验？本计划建议同意。
-5. 是否按本文件 §8 将六种状态写进 em-tdb-v2 的正式 artifact 状态，并按新契约重构接口、不保留旧格式向后兼容？本计划建议同意。
+以下人工决策已冻结，不再作为待拍板项：
+
+1. Plan B+ 允许只对 scoped phase/element subset 输出，不宣称完整 7 元素 TDB；
+2. Cr 保留在全局元素池，但初始 profile 默认隔离；
+3. Plan B+ 不输出 `TC/TN/BMAGN`，有限温 CALPHAD 磁性项关闭；
+4. QHA 数据域为 `0–1000 K`，TDB 导出域为 `298.15–1000 K`；
+5. `FCC_L12` 是首轮生产目标；
+6. 最终 TDB 使用 `GHSERXX`，QHA 对齐使用 `DFT_QHA_SERXX`，公式为“减 DFT-SER、加 SGTE-GHSER”；
+7. 新接口使用 Plan B+ artifact 状态和 canonical phase 名称，不对旧格式做隐式向后兼容。
+
+后续工程任务是 B0.1，不是重新讨论科学范围：canonical phase migration、dual-reference schema
+校验、admission ledger 和下游 adapter。
 
 ### 8.1 2026-11-12 B0 人工补充
 
@@ -403,14 +416,193 @@ Plan B+ 的成功标准不是“所有端基都被塞进一个 TDB”，而是�
 - `elements = Al Hf Nb Ta Ti Zr`，Cr 仅在全局研究池保留；
 - active phase bodies = `BCC_B2`（父相 `BCC_A2`）和 `FCC_L12`（父相 `FCC_A1`）；
 - `BCC_B2` 使用 1a:1b = 0.5:0.5，`FCC_L12` 使用 1a:3c = 0.25:0.75；
-- 温度域为 QHA 0–1000 K，TDB 导出下限暂按 298.15 K 处理并待人工确认；
+- 温度域为 QHA 0–1000 K，TDB 导出域冻结为 298.15–1000 K；
+- `FCC_L12` 是首轮生产目标，不只是代码解耦测试目标；但每个端基仍需通过独立 QHA/admission gate；
 - 所有 VASP 计算 `ISPIN=2`，`magnetic_model=nominal_spin_polarized_0K_only`，有限温磁性项关闭；
-- `unary50` 初始只保留六个 active elements 的 SGTE-GHSER lineage；Cr 函数不保留，禁止同一元素混用 `GHSER` 与 `SER`。
+- `unary50` 初始只保留六个 active elements 的 SGTE-GHSER lineage；QHA 对齐同时使用 DFT-SER/QHA
+  reference 扣除内聚能，再加回 `GHSERXX`，而不是在最终 TDB 中并列混用 `GHSER` 与 `SER`；Cr 函数不保留。
 
-人工原文的“BCC_A2 1a:1b=0.5:0.5”与上一句“BCC_B2 是有序相”存在命名笔误；B0 暂按物理上正确的
-`BCC_B2 1a:1b=0.5:0.5` 记录，并在 B0 文档 §6.1 标记为需确认项。
+人工原文的“BCC_A2 1a:1b=0.5:0.5”是命名笔误；B0 已按物理上正确的
+`BCC_B2 1a:1b=0.5:0.5` 记录。`B2_BCC`/`L12_FCC` 到 canonical 名称的显式迁移进入 B0.1。
 
-## 9. 下游接口与兼容策略
+## 9. 2026-11-12 执行修订：B0.1、admission ledger 与 FCC_L12-Al-Zr-Ti
+
+本节覆盖本文件前面关于“等待主管拍板”的旧表述；与当前 B0 契约冲突时以本节和
+`em-tdb-v2/docs/design/B0-PlanBplus契约冻结-20261112.md` 为准。
+
+### 9.1 阶段顺序
+
+```text
+B0       契约冻结                         已完成
+B0.1     canonical name + dual-reference migration（契约迁移完成）
+B1       B5070 mirror + 84-object ledger
+B1.1     strict/conditional/blocked audit
+B1.2     5% matrix analysis and q-weighted diagnostic report
+B2       FCC_L12-Al-Zr-Ti 9-endmember slice
+B2.1     FCC_A1 parent + SER/reference closure
+B2.2     TDB candidate + pycalphad round-trip
+C0       PhaseForgePlus independent binary/ordered-phase smoke
+停止     不启动六元素 MACE、large SQS、ESPEI
+```
+
+### 9.2 B0.1 canonical migration
+
+必须一次性修改 runtime registry、config、discovery、registry semantic checks、TDB renderer、
+fixtures 和 tests：
+
+- 新输出只能使用 `BCC_B2`、`FCC_L12`；
+- `B2_BCC`、`L12_FCC` 只在明确 legacy adapter 中识别；
+- 默认 runtime 不静默兼容旧 phase token；
+- 新 artifact 必须写 `phase_registry_version=phase-registry-v2`；
+- dual-reference schema 必须区分 `SGTE_GHSER` target 与 `DFT_QHA_SER` source；
+- DFT-SER source 缺失时不能用 GHSER 静默替代，状态不得升级为 `fit_eligible`。
+
+B0.1 的完成判据不是“旧数据能继续跑”，而是：默认 runtime/config/fixture/test 中不再把
+`B2_BCC`/`L12_FCC` 当作生产 phase token；legacy adapter 默认关闭；registry v2 与 schema 成为默认
+入口；现有 `BCC_A2`/`FCC_A1` 父相及 `BCC_B2 1a:1b=0.5:0.5`、`FCC_L12 1a:3c=0.25:0.75`
+定义保持不变。历史 TDB、历史 docs 和 evidence 不批量改名。
+
+B0.1 不提交新 VASP、不提交 Slurm、不启动 ESPEI。
+
+**执行记录（2026-11-12，零机时）**：
+
+- 默认 config 已指向 `phase-registry-v2.yaml`；fixtures/discovery/renderer 的新输出使用
+  `BCC_B2`/`FCC_L12`；`B2_BCC`/`L12_FCC` 仅保留在 `registry/aliases.py` 的显式 adapter 及
+  v1 历史 registry/evidence 中。
+- 默认 config/discovery/registry semantics 均拒绝 legacy token；旧 registry 路径也不能作为默认输入。
+- artifact envelope 已把 `reference_basis` 列为必需项；最终 unary kind 固定为 `SGTE_GHSER`，
+  QHA alignment kind 固定为 `DFT_QHA_SER`，逐元素 DFT source/hash 缺失或指向 GHSER/unary50
+  时 fail-closed。
+- 验证：`em-tdb-v2` 的 `PYTHONPATH=src .conda/bin/python -m pytest -q` 为
+  **270 passed / 8 warnings**；重点 registry/legacy/artifact 测试为 **48 passed**。
+- 仍未完成：B1 的 84-object admission ledger、B1.1 strict/conditional/blocked 审计和 B1.2
+  5%/q-weighted 报告；这些不能因 B0.1 测试通过而自动升级 artifact 状态。
+
+### 9.3 当前镜像和账本
+
+截至本计划修订：
+
+```text
+B5070 镜像端点：44
+本地 + B5070 去重后：83/84
+唯一未完成：FCC-Hf-Ti-4
+JobId：2368
+状态：RUNNING
+```
+
+`FCC-Cr-Zr-4`、`FCC-Ta-Ti-4`、`FCC-Ti-Ti-4` 已进入本地镜像和 MANIFEST；
+`FCC-Hf-Ti-4` 在没有完整 `*-dfpt-qha.json`、7 个体积、11 个温度点和 mesh diagnostics 前只保留为 running。
+
+执行规则：
+
+- MANIFEST 可以先更新；
+- `QHA曲线质量总览-20261112.md` 不得在 2368 完成前更新，也不得提前把 `FCC-Hf-Ti-4` 写成
+  final QHA 质量总览行；它当前只能作为 running/待审计对象存在；
+- 2368 完成后先执行 mirror verify 和 artifact admission，再重新生成 `--panel --curves --eos --gap`；
+- `NO_RESULT` 不计入 5% 门通过数。
+
+### 9.4 Admission ledger 与模式门
+
+每个端基的 ledger 至少记录：
+
+```text
+artifact_id, source_cluster, source_path, source_sha256, run_id,
+phase, elements, applicability, mode_gap, q_weighted_mode_count,
+near_zero_risk, n_validated, v0_inside_sampled_window,
+temperature_domain, artifact_status, status_reason_codes
+```
+
+严格 `qha_candidate` 条件为：
+
+```text
+harmonic_QHA_applicable
+mode_gap = 0
+near_zero_risk = false
+n_validated = 7
+V0 inside sampled window
+source/hash/provenance complete
+```
+
+5% 门保持不变，不因 BCC 三元素矩阵缺失而全局放宽。三元素矩阵诊断结论：
+
+| 矩阵 | 5% 门 | 诊断性最小放宽 |
+|---|---|---:|
+| BCC_B2 | 无完整三元素矩阵 | 无权 17.2757%；q-weighted 15.3034% |
+| FCC_L12 | 已有完整 Al-Hf-Zr、Al-Ti-Zr 矩阵 | 当前 5% 已足够 |
+| BCC_B2 + FCC_L12 | 无完整三元素矩阵 | 由 BCC_B2 瓶颈控制 |
+
+`15.3034%` 只是当前 q-weighted force-constant/mesh 诊断下的阈值，不是生产硬门，也不是最终物理定律。
+
+### 9.5 FCC_L12-Al-Zr-Ti 最小闭合切片
+
+首轮切片选 `Al-Zr-Ti`，是因为现有元素池中最直接的 L1₂ 实验锚点恰好落在这三个元素上：Knipling 2008
+报告 `Al₃Zr` 与 `Al₃(Zr₁₋ₓTiₓ)` 的亚稳 L1₂ 析出，并用 L1₂ 超点阵反射给出了结构证据。该锚点支撑本切片
+采用 L1₂ 原型及 `(A)1a(B)3c` 的 1a/3c 占位方向语义；它不提供本数据库端基自由能的实验测量值。
+
+但该锚点必须带着限定使用：实验对象是常规凝固的稀 Al 基体（`Al–0.1Zr`、`Al–0.1Zr–0.1Ti`，at.%）
+中的时效析出相，L1₂ 是亚稳相并可能向平衡 D0₂₃ 转变；它不是完整高熵 L1₂ 合金，也不证明
+`Al-Zr-Ti` 三元 FCC_L12 相区在全成分、全温区稳定。因此，首轮选 `Al-Zr-Ti` 是为了用最小的
+`3×3` 有序端基矩阵闭合一个具有直接结构锚点的切片，**不是**宣称完整生产相图已经验证。九个
+端基仍须逐项通过 QHA/admission gate，整条切片仍须通过参考态、phase/type 和 round-trip 门，
+之后才可能升级 artifact 状态。
+
+证据边界见：
+[`RESEARCH_MAINLINE.md`](../../RESEARCH_MAINLINE.md) §1.2；
+[`多元合金元素池与实验锚点证据汇报.md`](../../docs/多元合金元素池与实验锚点证据汇报.md) §2.4、§5、
+附录 C（Knipling, Dunand & Seidman, *Acta Materialia* 56, 1182–1195, 2008）。
+
+首轮生产目标固定为完整 `3×3` 有序端基矩阵：
+
+```text
+FCC-Al-Al-4   FCC-Al-Zr-4   FCC-Al-Ti-4
+FCC-Zr-Al-4   FCC-Zr-Zr-4   FCC-Zr-Ti-4
+FCC-Ti-Al-4   FCC-Ti-Zr-4   FCC-Ti-Ti-4
+```
+
+附带参考对象：
+
+```text
+SER-Al-1   SER-Zr-1   SER-Ti-1   FCC_A1 parent/reference
+```
+
+严格闭合条件：
+
+```text
+9 个 FCC_L12 端基全部为 qha_candidate
+所有端基 mode_gap = 0
+near_zero_risk = false
+7/7 volumes validated
+298.15–1000 K 温域一致
+DFT_QHA_SER references 完整
+FCC_L12 1a:3c=0.25:0.75
+TDB phase/constituent/round-trip 通过
+```
+
+当前临时状态：`FCC-Al-Ti-4` 和 `FCC-Zr-Ti-4` 暂按 conditional；`FCC-Ti-Ti-4` 的远程完成结果
+必须在镜像刷新后重新审计。九端基未全部通过时，不标 `fit_eligible`，交付 conditional baseline，
+不扩张到其他 FCC_L12 端基。
+
+### 9.6 PhaseForgePlus C0 smoke
+
+PhaseForgePlus 只在独立环境中执行：
+
+```text
+官方 Pt-W 单次 objective evaluation
+→ toy FCC_A1/FCC_L12 亚晶格解析
+→ 外部独立 NEQ 数据
+→ excess 参数白名单优化
+→ em-tdb-v2 artifact/provenance wrapper
+```
+
+必须确认 `FCC_L12 1a:3c=0.25:0.75` 未被降为单亚晶格，GHSER/DFT-SER 未被改写，
+不激活磁性项，且输出不得自动成为 `tdb_validated`。不接六元素 MACE、不接大规模 SQS、不接 ESPEI。
+
+C0 的停止条件：官方 Pt-W smoke 不能复现、toy FCC_L12 解析后亚晶格 ratio 不是 `0.25:0.75`、
+需要改写 GHSER/DFT-SER 才能运行、或输出 provenance 无法回接到 em-tdb-v2 artifact 时，立即停止；
+不得以扩大 toy 系统、引入 MACE 或转入 ESPEI 来绕过失败。C0 通过也只允许进入独立的下游优化器
+评估，不得自动升级任何 QHA/磁性/TDB 状态。
+
+## 10. 下游接口与兼容策略
 
 Plan B+ 下游接口是一次新契约重构，不保留旧格式的向后兼容适配。原因是此前尚未冻结具体的
 ht-vasp → em-tdb-v2 数据格式契约；继续兼容多个旧字段会重新引入 `production_ready` 多源冲突、
@@ -430,14 +622,14 @@ em-tdb-v2 正式消费的 artifact 必须带：
 读取 legacy 数据，应走明确的 legacy 分支，不得静默适配到新契约。新契约变更不保证向后兼容，
 以 schema version 和 profile registry 为准。
 
-## 10. 架构审查结论（gpt-6.1-sol，2026-11-11）
+## 11. 架构审查结论（gpt-6.1-sol，2026-11-11）
 
 本计划经 `gpt-6.1-sol` 只读审查后，结论为：**有条件批准进入 B0；不批准直接进入 B3 放量、B5 ESPEI 拟合或 B6 TDB 发布**。
 
 审查要求已回写本计划：
 
 1. 状态机拆为 `qha_candidate`、`fit_eligible`、`tdb_validated`、`conditional_metastable`、`magnetic_reference_unresolved`、`blocked`，避免上游候选被误读成生产完成；
-2. scoped subset 必须是闭合的 `phase-registry-v1.yaml` profile，包含元素、phase/sublattice、完整端基矩阵、unary/SER 和 SQS 覆盖；15 个非 Cr 二元只是优先级集合，不自动构成完整 6 元素 TDB；
+2. scoped subset 必须是闭合的 `phase-registry-v2.yaml` profile，包含元素、phase/sublattice、完整端基矩阵、unary/SER 和 SQS 覆盖；15 个非 Cr 二元只是优先级集合，不自动构成完整 6 元素 TDB；
 3. Plan B+ 明确为 `nominal_spin_polarized_0K_only`，关闭 CALPHAD 有限温磁性项；没有 `TC/TN/BMAGN` 不代表可以不检查 TDB 是否错误激活磁性模型；
 4. q-weighted 模式数是生产硬门：同一 primitive/mesh/weight/体积映射，生产 harmonic 体积要求完整可比的积分模式空间；无权 5% 只作预警；
 5. `reciprocal_density=200` 保持冻结，但实际 KPOINTS、POTCAR、NBANDS、KPAR/NCORE 和 fingerprint 必须进入 provenance；SQS 旧文档的“显式 KPOINTS 未做”已改为与该协议一致的“实际网格审计待补”。

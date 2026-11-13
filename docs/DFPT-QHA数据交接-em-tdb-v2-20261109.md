@@ -8,7 +8,15 @@
 
 ## 0. 三句话摘要
 
-1. **84 端基池里 76 个有可用结果**，8 个完全没有（都在 B5070 重跑中或刚完成）。判定分布：`harmonic_QHA_applicable` 29、`finite_q_soft_mode` 37、`numerical_unresolved` 6、`gamma_soft_mode` 3、`incommensurate_soft_mode_suspected` 1。
+> ### ⚠ 2026-11-13 更新：池已 84/84 完成
+>
+> 本文写于 2026-11-09，当时的数字（76 有结果 / 8 缺）已过时。**当前是 84/84，0 缺**：
+> `harmonic_QHA_applicable` **30**、`finite_q_soft_mode` **42**、`numerical_unresolved` 6、
+> `gamma_soft_mode` 3、`incommensurate_soft_mode_suspected` 3、`NO_RESULT` **0**。
+> 详见 [`DFPT-QHA池完成-20261113.md`](DFPT-QHA池完成-20261113.md)。
+> **本文的 schema、单位与三个数值陷阱（§2–§3）仍然有效**，只有数量变了。
+
+1. **84 端基池里 76 个有可用结果**（**已过时，见上方更新**），8 个完全没有。判定分布：`harmonic_QHA_applicable` 29、`finite_q_soft_mode` 37、`numerical_unresolved` 6、`gamma_soft_mode` 3、`incommensurate_soft_mode_suspected` 1。
 2. **磁盘上的所有归档文件都还是旧格式**（`gibbs_eV` 用普通名）。本日新增的"非谐端基改用 `*_conditional`"规则只在代码里生效，**尚未重跑任何端基**。下游今天读到的一定是普通名——但**不能依赖普通名等于"可用"**。
 3. **最大陷阱不是字段缺失，是能量基准**：`free_energies_eV` 是**相对值**（相对静态能量），`gibbs_eV` 是**绝对值**。两者不同源，混用会直接算错。
 
