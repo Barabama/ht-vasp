@@ -10,7 +10,12 @@ from jobflow.core.reference import OutputReference
 from pymatgen.core import Lattice, Structure
 
 from htvasp.sqs.jobs import make_static_observation
-from htvasp.sqs.maker import SqsCalculationMaker
+from htvasp.sqs.maker import (
+    SQS_PARALLEL_TRIAL_ENV,
+    SQS_PARALLEL_TRIAL_ID,
+    SQS_PARALLEL_TRIAL_TAGS,
+    SqsCalculationMaker,
+)
 from htvasp.sqs.task_doc import SqsStaticObservation
 from htvasp.workflows import SqsMixingWorker
 
@@ -97,6 +102,34 @@ def test_both_passes_use_the_same_shape_locked_protocol():
     assert _isifs(
         _worker(relax_incar={**RELAX_INCAR, "ISIF": 3})._make_flow(_structure())
     ) == [3, 3]
+
+
+def test_parallel_trial_overrides_both_relax_inputs_only(monkeypatch):
+    monkeypatch.setenv(SQS_PARALLEL_TRIAL_ENV, SQS_PARALLEL_TRIAL_ID)
+    monkeypatch.setenv("SLURM_NTASKS", "32")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+
+    flow = _worker(global_incar={"ENCUT": 520})._make_flow(_structure())
+    relax_settings = [_vasp_settings(job) for job in flow.jobs[:2]]
+    assert len(relax_settings) == 2
+    for settings in relax_settings:
+        assert {tag: settings[tag] for tag in SQS_PARALLEL_TRIAL_TAGS} == SQS_PARALLEL_TRIAL_TAGS
+        assert "NPAR" not in settings
+        assert settings["ENCUT"] == 520
+    assert [settings["ISTART"] for settings in relax_settings] == [0, 1]
+
+
+def test_parallel_trial_requires_the_reviewed_resource_shape(monkeypatch):
+    monkeypatch.setenv(SQS_PARALLEL_TRIAL_ENV, SQS_PARALLEL_TRIAL_ID)
+    monkeypatch.setenv("SLURM_NTASKS", "16")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    with pytest.raises(ValueError, match="32 MPI tasks"):
+        _worker()._make_flow(_structure())
+
+    monkeypatch.setenv("SLURM_NTASKS", "32")
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    with pytest.raises(ValueError, match="OMP_NUM_THREADS=1"):
+        _worker()._make_flow(_structure())
 
 
 def test_worker_refuses_a_recipe_without_isif():

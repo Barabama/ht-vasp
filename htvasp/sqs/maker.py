@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,11 @@ from jobflow import Flow, Maker
 from pymatgen.core import Structure
 
 from htvasp.sqs.jobs import make_static_observation
+
+
+SQS_PARALLEL_TRIAL_ENV = "HTVASP_SQS_PARALLEL_TRIAL"
+SQS_PARALLEL_TRIAL_ID = "tdb-sqs-20261117-kpar2-ncore8"
+SQS_PARALLEL_TRIAL_TAGS = {"KPAR": 2, "NCORE": 8}
 
 
 @dataclass
@@ -58,6 +64,22 @@ class SqsCalculationMaker(Maker):
         return {}
 
     def _relax_maker(self, extra_incar: dict[str, Any]) -> RelaxMaker:
+        incar = {**self.global_incar, "LWAVE": True, **self.relax_incar, **extra_incar}
+        if os.environ.get(SQS_PARALLEL_TRIAL_ENV) == SQS_PARALLEL_TRIAL_ID:
+            from atomate2 import SETTINGS
+
+            # Enable only in the replacement jobs. Keep the archived recipe
+            # and its fingerprints independent of the execution layout.
+            if os.environ.get("SLURM_NTASKS") != "32":
+                raise ValueError("The tdb-sqs parallel trial requires 32 MPI tasks")
+            if os.environ.get("OMP_NUM_THREADS") != "1":
+                raise ValueError("The tdb-sqs parallel trial requires OMP_NUM_THREADS=1")
+            conflicts = {"KPAR", "NCORE", "NPAR"} & (
+                incar.keys() | SETTINGS.VASP_INCAR_UPDATES.keys()
+            )
+            if conflicts:
+                raise ValueError(f"Parallel trial would override existing tags: {sorted(conflicts)}")
+            incar.update(SQS_PARALLEL_TRIAL_TAGS)
         return RelaxMaker(
             name="sqs relax",
             run_vasp_kwargs=self.run_vasp_kwargs,
@@ -68,12 +90,7 @@ class SqsCalculationMaker(Maker):
             input_set_generator=RelaxSetGenerator(
                 user_potcar_functional=self.potcar_functional,
                 user_kpoints_settings=self._kpoints_settings(),
-                user_incar_settings={
-                    **self.global_incar,
-                    "LWAVE": True,
-                    **self.relax_incar,
-                    **extra_incar,
-                },
+                user_incar_settings=incar,
             ),
         )
 
